@@ -1,0 +1,127 @@
+name: RSM installed MariaDB outage QA
+on:
+  push:
+    branches: [qa/rsm-codex-full-rerun-20261215]
+    paths: [.github/workflows/qa-mariadb-outage.yml]
+permissions:
+  contents: read
+jobs:
+  outage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          git fetch --no-tags https://github.com/Mrvibecodic/remnawave-subscription-middleware.git 8256fef6c684382044d3bbbfc3fcd439c81ad828
+          git fetch --no-tags https://github.com/Leonid-Perkin/remnawave-subscription-middleware.git cfc76aff96009739465e58b0672601bcf5c76115
+      - name: Confirm installed MariaDB liveness and readiness during outage and recovery
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          trap 'docker ps -a; for c in maria maria-rollback app84 app86 appsq rollback84; do docker logs --tail 20 "$c" 2>/dev/null || true; done' ERR
+          git fetch --no-tags https://github.com/Leonid-Perkin/remnawave-subscription-middleware.git 79c8e7972909e9812c4ececa439c439fff12d056
+          git worktree add --detach /tmp/rsm86 79c8e7972909e9812c4ececa439c439fff12d056
+          git -C /tmp/rsm86 -c user.name=QA -c user.email=qa@invalid merge --no-edit 8256fef6c684382044d3bbbfc3fcd439c81ad828
+          if ! git -C /tmp/rsm86 -c user.name=QA -c user.email=qa@invalid merge --no-edit cfc76aff96009739465e58b0672601bcf5c76115; then
+           test "$(git -C /tmp/rsm86 diff --name-only --diff-filter=U)" = ".github/workflows/ci.yml"
+           git -C /tmp/rsm86 checkout --ours .github/workflows/ci.yml
+           git -C /tmp/rsm86 add .github/workflows/ci.yml
+           git -C /tmp/rsm86 -c user.name=QA -c user.email=qa@invalid commit --no-edit
+          fi
+          docker build --quiet -t rsm-qa86 /tmp/rsm86
+          docker network create --internal rsm-isolated
+          docker pull mariadb:11.8.10
+          start_db() {
+           docker run -d --name "$1" --network rsm-isolated -v "$1-db:/var/lib/mysql" -e MARIADB_ROOT_PASSWORD=qa-only-root -e MARIADB_DATABASE=submw -e MARIADB_USER=submw -e MARIADB_PASSWORD=qa-only mariadb:11.8.10
+           for i in $(seq 1 90); do
+            if docker exec "$1" healthcheck.sh --connect --innodb_initialized >/dev/null 2>&1; then return; fi
+            sleep 1
+           done
+           return 1
+          }
+          start_app() {
+           docker run -d --name "$1" --network rsm-isolated -v "$2:/var/www/html/data" -e SUBMW_SCENARIO=standalone -e SUBMW_TEST_IPINFO=http://127.0.0.1:9/ -e SUBMW_TEST_GEOSRC=http://127.0.0.1:9/ "$3"
+           for i in $(seq 1 40); do
+             if docker exec "$1" php -r 'exit(@fsockopen("127.0.0.1",80)?0:1);'; then return; fi
+             sleep 1
+           done
+           return 1
+          }
+          cat >/tmp/rsm-qa.php <<'PHP'
+          <?php
+          $_SERVER['REQUEST_URI']='/'; $_SERVER['REMOTE_ADDR']='127.0.0.1';
+          chdir('/var/www/html');
+          require 'lib.php';
+          $a=$argv[1]; $arg=$argv[2]??'';
+          function must($v,$m) {if (!$v) throw new RuntimeException($m); }
+          if ($a==='seed') {
+           $db=$arg==='sqlite'?['driver'=>'sqlite','path'=>__DIR__.'/unused']:['driver'=>'mysql','host'=>$arg,'port'=>3306,'name'=>'submw','user'=>'submw','pass'=>'qa-only','charset'=>'utf8mb4'];
+           if ($arg==='sqlite') $db['path']='/var/www/html/data/submw.sqlite';
+           $hash=password_hash('qa-synthetic-password',PASSWORD_DEFAULT);
+           $c=['installed'=>true,'db'=>$db,'admin_user'=>'qa-synthetic','admin_pass_hash'=>$hash];
+           file_put_contents(config_path(),"<?php return ".var_export($c,true).";");
+           foreach (install_statements() as $s) db()->exec($s);
+           foreach (install_seed_values() as $k=>$v) set_setting($k,$v);
+           set_setting('geoip_auto','0');
+           set_setting('service_name','rsm-qa-data «Метка» 🚀');
+           chmod(config_path(),0640);
+           echo 'SEEDED '.db_driver().' '.PHP_VERSION.PHP_EOL;
+          } elseif ($a==='db-down') {
+           must(is_installed() && db_driver()==='mysql','installed mysql fixture missing');
+           must(db()===null,'MariaDB connection unexpectedly succeeded');
+           echo 'READY_DB=no (installed MariaDB unreachable)'.PHP_EOL;
+          } elseif ($a==='verify') {
+           must(db() && is_installed() && db_driver()===$arg,'DB/config');
+           must(setting('service_name')==='rsm-qa-data «Метка» 🚀','marker');
+           must((cfg()['admin_user']??'')==='qa-synthetic' && password_verify('qa-synthetic-password',cfg()['admin_pass_hash']??''),'persisted admin credential');
+           echo 'VERIFIED '.db_driver().' '.PHP_VERSION.' '.hash('sha256',setting('service_name')).PHP_EOL;
+          } elseif ($a==='backup') {
+           $f=backup_create('manual','qa-encrypted-pass',false,null,$err);
+           must(is_string($f)&&$f!=='','backup '.$err);
+           echo backup_dir().'/'.$f;
+          } elseif ($a==='restore') {
+           $r=backup_restore($arg,'qa-encrypted-pass',[],null,$err);
+           must(is_array($r),'restore '.$err);
+           echo 'RESTORED '.db_driver().' skipped='.json_encode($r['skipped']??[]).PHP_EOL;
+          } elseif ($a==='hold') {
+           $h=backup_lock($err);
+           must(is_resource($h),'lock '.$err);
+           file_put_contents('/tmp/lock-ready','1');
+           sleep(12);
+           backup_unlock($h);
+          } elseif ($a==='busy') {
+           $f=backup_create('manual','qa-encrypted-pass',false,null,$err);
+           must($f==='' && $err===BK_BUSY,'expected backup busy');
+           $r=backup_restore($arg,'qa-encrypted-pass',[],null,$err);
+           must($r===null && $err===BK_BUSY,'expected restore busy');
+           echo 'CONTENTION backup and restore rejected as busy'.PHP_EOL;
+          } elseif ($a==='backup-dir') {
+           echo backup_dir_ready();
+          }
+          PHP
+          put_qa() { docker cp /tmp/rsm-qa.php "$1:/tmp/rsm-qa.php"; }
+          qa() { local c="$1"; shift; docker exec -u www-data "$c" php -d display_errors=stderr -d error_reporting=-1 /tmp/rsm-qa.php "$@"; }
+          start_db maria
+          start_app app86 rsm-main rsm-qa86
+          put_qa app86
+          qa app86 seed maria
+          probe() {
+           docker exec app86 php -r '$c=curl_init("http://127.0.0.1/_submw_health"); curl_setopt_array($c,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>3]); $b=curl_exec($c); $s=curl_getinfo($c,CURLINFO_RESPONSE_CODE); printf("LIVENESS HTTP %d %s\n",$s,$b); exit($s===200&&$b==="ok"?0:1);'
+          }
+          probe
+          qa app86 verify mysql
+          docker stop maria
+          probe
+          qa app86 db-down
+          docker start maria
+          for i in $(seq 1 90); do
+           if docker exec maria healthcheck.sh --connect --innodb_initialized >/dev/null 2>&1; then break; fi
+           sleep 1
+          done
+          docker exec maria healthcheck.sh --connect --innodb_initialized
+          probe
+          qa app86 verify mysql
+          echo 'PASS installed MariaDB outage: HTTP liveness held, database readiness failed during outage and recovered with original persistent marker'

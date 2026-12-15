@@ -1,0 +1,144 @@
+name: RSM disposable acceptance
+on:
+  push:
+    branches: [qa/rsm-codex-full-rerun-20261215]
+permissions:
+  contents: read
+jobs:
+  acceptance:
+    name: Docker acceptance (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [upstream, php86, health, combined]
+    env:
+      BASE: 8256fef6c684382044d3bbbfc3fcd439c81ad828
+      PHP_HEAD: 79c8e7972909e9812c4ececa439c439fff12d056
+      HEALTH_HEAD: cfc76aff96009739465e58b0672601bcf5c76115
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - name: Fetch and combine pinned sources
+        shell: bash
+        run: |
+          git init -q source
+          cd source
+          git config user.name "Isolated QA"
+          git config user.email "qa@invalid"
+          git fetch --no-tags https://github.com/Mrvibecodic/remnawave-subscription-middleware.git "$BASE"
+          git fetch --no-tags https://github.com/Leonid-Perkin/remnawave-subscription-middleware.git "$PHP_HEAD" "$HEALTH_HEAD"
+          git switch --detach "$BASE"
+          git worktree add --detach ../base "$BASE"
+          if [[ $VARIANT = php86 || $VARIANT = combined ]]; then git merge --no-edit "$PHP_HEAD"; fi
+          if [[ $VARIANT = health ]]; then git merge --no-edit "$HEALTH_HEAD"; fi
+          if [[ $VARIANT = combined ]]; then
+            if ! git merge --no-commit "$HEALTH_HEAD"; then
+              test "$(git diff --name-only --diff-filter=U)" = .github/workflows/ci.yml
+              # This disposable runner applies both original smoke assertions below.
+              git checkout --ours .github/workflows/ci.yml
+              git add .github/workflows/ci.yml
+            fi
+            git commit -m 'Combine pinned drafts for disposable acceptance'
+          fi
+          git log -4 --oneline
+          git status --porcelain
+      - name: Build and verify PHP and HTTP
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          docker version
+          docker build --no-cache -t qa:base base
+          docker build --no-cache -t qa:target source
+          docker build -t qa:target source
+          docker image inspect qa:base qa:target --format '{{.Id}} {{.Size}}'
+          docker run --rm --entrypoint php qa:target -v
+          docker run --rm --entrypoint php qa:target -m
+          docker run --rm --entrypoint php-fpm qa:target -t
+          docker run --rm --entrypoint nginx qa:target -t
+      - name: SQLite volume upgrade and rollback; original smoke checks; PHP-FPM liveness
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          volume=qa-synthetic-data
+          snapshot=qa-synthetic-snapshot
+          docker volume create "$volume"
+          docker volume create "$snapshot"
+          cleanup() {
+            for c in qa-old qa-target qa-rollback; do
+              docker inspect -f '{{json .State.Health}}' "$c" 2>/dev/null || true
+              docker rm -f "$c" >/dev/null 2>&1 || true
+            done
+            docker volume rm "$volume" "$snapshot" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          start() {
+            docker run -d --name "$1" --mount "source=$3,target=/var/www/html/data" -e SUBMW_SCENARIO=standalone "$2"
+          }
+          waithealth() {
+            local cn="$1" want="$2" got
+            for i in $(seq 1 85); do
+              got=$(docker inspect -f '{{.State.Health.Status}}' "$cn")
+              if [[ $got = "$want" ]]; then printf '%s: %s (%s)\n' "$cn" "$got" "$(date -u +%FT%TZ)"; return; fi
+              test "$(docker inspect -f '{{.State.Running}}' "$cn")" = true
+              sleep 2
+            done
+            return 1
+          }
+          admin_guard() {
+            docker exec "$1" php -r '$c=curl_init("http://127.0.0.1/admin/"); curl_setopt_array($c,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>5]); $b=curl_exec($c); exit(curl_getinfo($c,CURLINFO_RESPONSE_CODE)===403 && is_string($b) && str_contains($b,"Откройте прослойку по домену") ? 0 : 1);'
+          }
+          fixture() {
+            docker exec "$1" php -r '
+              $_SERVER["REQUEST_URI"]="/"; $_SERVER["REMOTE_ADDR"]="127.0.0.1";
+              require "/var/www/html/lib.php"; $p=db(); if (!$p) exit(11);
+              if ($argv[1]==="seed") {
+                foreach (install_statements() as $s) $p->exec($s);
+                set_setting("qa_synthetic_marker","Проверка-8.6");
+              }
+              $marker=$p->query("SELECT v FROM settings WHERE k=\"qa_synthetic_marker\"")->fetchColumn();
+              if ($marker!=="Проверка-8.6" || $p->query("PRAGMA integrity_check")->fetchColumn()!=="ok") exit(12);
+              echo PHP_VERSION, " ", hash("sha256",$marker), PHP_EOL;
+            ' "$2"
+          }
+          start qa-old qa:base "$volume"
+          waithealth qa-old healthy
+          admin_guard qa-old
+          docker exec -i qa-old sh -c 'cat > /var/www/html/data/config.php && chown www-data:www-data /var/www/html/data/config.php' <<'PHP'
+          <?php
+          return ['installed'=>true,'db'=>['driver'=>'sqlite','path'=>__DIR__.'/submw.sqlite'],'admin_user'=>'admin','admin_pass_hash'=>password_hash('synthetic-ci-only', PASSWORD_DEFAULT)];
+          PHP
+          fixture qa-old seed
+          docker stop qa-old
+          docker run --rm --entrypoint sh --mount "source=$volume,target=/old,readonly" --mount "source=$snapshot,target=/copy" qa:base -ec 'cp -a /old/. /copy/'
+          start qa-target qa:target "$volume"
+          waithealth qa-target healthy
+          fixture qa-target verify
+          docker restart qa-target
+          waithealth qa-target healthy
+          fixture qa-target verify
+          start qa-rollback qa:base "$snapshot"
+          waithealth qa-rollback healthy
+          fixture qa-rollback verify
+          if [[ $VARIANT = health || $VARIANT = combined ]]; then
+            docker exec qa-target php -r '$c=curl_init("http://127.0.0.1/_submw_health"); curl_setopt_array($c,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>3]); $b=curl_exec($c); exit(curl_getinfo($c,CURLINFO_RESPONSE_CODE)===200 && $b==="ok" ? 0 : 1);'
+            ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' qa-target)
+            test "$(curl --noproxy '*' -sS --max-time 5 -o /dev/null -w '%{http_code}' "http://$ip/_submw_health")" = 403
+            fpm=$(docker exec qa-target sh -c 'for pid in $(cat /proc/1/task/1/children); do [ "$(cat "/proc/$pid/comm")" != php-fpm ] || { printf "%s\n" "$pid"; break; }; done')
+            [[ $fpm =~ ^[0-9]+$ ]]
+            children=$(docker exec qa-target cat "/proc/$fpm/task/$fpm/children")
+            docker exec qa-target sh -c 'kill -STOP "$@"' sh "$fpm" $children
+            docker exec qa-target php -r '$s=fsockopen("127.0.0.1",9000,$e,$m,2); exit($s ? 0 : 1);'
+            docker exec qa-target sh -ec 'kill -0 "$(cat /run/nginx.pid)"'
+            waithealth qa-target unhealthy
+            docker exec qa-target sh -c 'kill -CONT "$@"' sh $children "$fpm"
+            waithealth qa-target healthy
+            docker exec qa-target sh -ec '
+              master=$(cat /run/nginx.pid)
+              kill -STOP "$master"
+              workers=$(cat "/proc/$master/task/$master/children")
+              test -n "$workers"
+              for pid in $workers; do kill -STOP "$pid"; done
+            '
+            waithealth qa-target unhealthy
+          fi

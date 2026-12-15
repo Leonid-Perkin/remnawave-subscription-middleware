@@ -1,0 +1,64 @@
+name: RSM health response contracts
+on:
+  push:
+    branches: [qa/rsm-codex-full-rerun-20261215]
+permissions:
+  contents: read
+jobs:
+  response:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - name: Reject invalid HTTP status and body on isolated health probe
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git init -q app
+          git -C app fetch --no-tags https://github.com/Leonid-Perkin/remnawave-subscription-middleware.git cfc76aff96009739465e58b0672601bcf5c76115
+          git -C app switch --detach FETCH_HEAD
+          docker build -t qa:response app
+          docker run -d --name qa-response --network none --health-start-period=0s --health-interval=2s qa:response
+          trap 'docker rm -f qa-response >/dev/null' EXIT
+          wait_state() {
+            local expected=$1 actual
+            for i in $(seq 1 50); do
+              actual=$(docker inspect -f '{{.State.Health.Status}}' qa-response)
+              [[ $actual != "$expected" ]] || { echo "Observed $actual"; return 0; }
+              sleep 1
+            done
+            docker inspect -f '{{json .State.Health}}' qa-response
+            return 1
+          }
+          output() {
+            docker exec qa-response php -r '$c=curl_init("http://127.0.0.1/_submw_health");curl_setopt_array($c,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>3]);$b=curl_exec($c);echo curl_getinfo($c,CURLINFO_RESPONSE_CODE),"|",$b;'
+          }
+          await_output() {
+            local expected=$1 actual
+            for i in $(seq 1 16); do
+              actual=$(output)
+              [[ $actual != "$expected" ]] || { printf 'HTTP response %s\n' "$actual"; return 0; }
+              sleep 1
+            done
+            printf 'Unexpected HTTP response: %q, wanted %q\n' "$actual" "$expected"
+            return 1
+          }
+          wait_state healthy
+          await_output '200|ok'
+          script=/usr/local/share/submw-healthcheck.php
+          printf '%s\n' '<?php http_response_code(200); echo "not-ok";' > "$RUNNER_TEMP/qa-response.php"
+          chmod 644 "$RUNNER_TEMP/qa-response.php"
+          docker exec -i qa-response sh -c 'cat > "$1"' sh "$script" < "$RUNNER_TEMP/qa-response.php"
+          await_output '200|not-ok'
+          wait_state unhealthy
+          echo "Wrong body with HTTP 200 rejected"
+          docker exec -i qa-response sh -c 'cat > "$1"' sh "$script" < app/docker/healthcheck.php
+          wait_state healthy
+          printf '%s\n' '<?php http_response_code(503); echo "ok";' > "$RUNNER_TEMP/qa-response.php"
+          docker exec -i qa-response sh -c 'cat > "$1"' sh "$script" < "$RUNNER_TEMP/qa-response.php"
+          await_output '503|ok'
+          wait_state unhealthy
+          echo "HTTP 503 with correct body rejected"
+          docker exec -i qa-response sh -c 'cat > "$1"' sh "$script" < app/docker/healthcheck.php
+          wait_state healthy
+          await_output '200|ok'
+          echo "Original HTTP response recovered"

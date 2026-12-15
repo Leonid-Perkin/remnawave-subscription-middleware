@@ -1,0 +1,86 @@
+name: RSM pinned PHP and database matrix
+on:
+  push:
+    branches: [qa/rsm-codex-full-rerun-20261215]
+permissions:
+  contents: read
+jobs:
+  matrix:
+    name: PHP ${{ matrix.php }} / ${{ matrix.db }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        php: ['8.3','8.4','8.5','8.6']
+        db: [sqlite, mariadb-10.11, mariadb-11.8, mysql-8.4]
+    services:
+      db:
+        image: ${{ matrix.db == 'mariadb-10.11' && 'mariadb:10.11' || matrix.db == 'mariadb-11.8' && 'mariadb:11.8' || matrix.db == 'mysql-8.4' && 'mysql:8.4' || '' }}
+        env:
+          MYSQL_ROOT_PASSWORD: disposable-matrix-root
+          MYSQL_DATABASE: submw_test
+          MYSQL_USER: submw_test
+          MYSQL_PASSWORD: ci-test-only
+        ports:
+          - 3306/tcp
+    steps:
+      - name: Fetch pinned heads and construct combined tree
+        shell: bash
+        run: |
+          git init -q .
+          git config user.name "Isolated QA"
+          git config user.email "qa@invalid"
+          git fetch --no-tags https://github.com/Mrvibecodic/remnawave-subscription-middleware.git 8256fef6c684382044d3bbbfc3fcd439c81ad828
+          git switch --detach FETCH_HEAD
+          git fetch --no-tags https://github.com/Leonid-Perkin/remnawave-subscription-middleware.git 79c8e7972909e9812c4ececa439c439fff12d056 cfc76aff96009739465e58b0672601bcf5c76115
+          git merge --no-edit 79c8e7972909e9812c4ececa439c439fff12d056
+          if ! git merge --no-commit cfc76aff96009739465e58b0672601bcf5c76115; then
+            test "$(git diff --name-only --diff-filter=U)" = .github/workflows/ci.yml
+            git checkout --ours .github/workflows/ci.yml
+            git add .github/workflows/ci.yml
+          fi
+          git commit -m 'Combine pinned drafts for PHP regression matrix'
+          git log -4 --oneline
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - name: Go checks and live test binary
+        working-directory: go
+        shell: bash
+        run: |
+          go version
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race -count=1 ./...
+          go build -o "$RUNNER_TEMP/submw-go" .
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: pdo_sqlite, pdo_mysql, curl, mbstring, dom, sodium
+          coverage: none
+      - name: Check database connection and run the real PHP suite
+        env:
+          SUBMW_TEST_GO_BIN: ${{ runner.temp }}/submw-go
+          DB_KIND: ${{ matrix.db }}
+          DB_PORT: ${{ job.services.db.ports[3306] }}
+        shell: bash
+        run: |
+          php -v
+          if [[ $DB_KIND != sqlite ]]; then
+            export SUBMW_TEST_MYSQL="host=127.0.0.1;port=$DB_PORT;name=submw_test;user=submw_test;pass=ci-test-only"
+            ready=false
+            for i in $(seq 1 60); do
+              if php -r 'try { $p=new PDO("mysql:host=127.0.0.1;port=".getenv("DB_PORT").";dbname=submw_test","submw_test","ci-test-only",[PDO::ATTR_TIMEOUT=>2]); echo $p->query("SELECT VERSION()")->fetchColumn(),PHP_EOL; } catch (Throwable $e) { exit(1); }'; then
+                ready=true
+                break
+              fi
+              sleep 2
+            done
+            test "$ready" = true
+          else
+            php -r 'echo (new PDO("sqlite::memory:"))->query("SELECT sqlite_version()")->fetchColumn(), PHP_EOL;'
+          fi
+          time php tools/test.php

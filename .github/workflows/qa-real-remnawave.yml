@@ -1,0 +1,325 @@
+name: RSM real Remnawave integration
+on:
+  push:
+    branches: [qa/rsm-codex-full-rerun-20261215]
+    paths: [.github/workflows/qa-real-remnawave.yml]
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BASE: 8256fef6c684382044d3bbbfc3fcd439c81ad828
+      PHP_RC: 79c8e7972909e9812c4ececa439c439fff12d056
+      HEALTH_RC: cfc76aff96009739465e58b0672601bcf5c76115
+    steps:
+      - name: Materialize both source candidates and build local images
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git init -q app
+          git -C app config user.name "Isolated QA"
+          git -C app config user.email "qa@invalid"
+          git -C app fetch --no-tags https://github.com/Mrvibecodic/remnawave-subscription-middleware.git "$BASE"
+          git -C app fetch --no-tags https://github.com/Leonid-Perkin/remnawave-subscription-middleware.git "$PHP_RC" "$HEALTH_RC"
+          git -C app switch --detach "$BASE"
+          git -C app merge --no-edit "$PHP_RC"
+          if ! git -C app merge --no-commit "$HEALTH_RC"; then
+            test "$(git -C app diff --name-only --diff-filter=U)" = .github/workflows/ci.yml
+            git -C app checkout --theirs .github/workflows/ci.yml
+            python3 - <<'PY'
+          import pathlib, subprocess
+          p=pathlib.Path("app/.github/workflows/ci.yml")
+          before=subprocess.check_output(["git","-C","app","show","HEAD:.github/workflows/ci.yml"],text=True)
+          marker=next(l.strip() for l in before.splitlines() if "Откройте прослойку по домену" in l).removeprefix("if ").removesuffix("; then")
+          image_steps=before[before.index("  images:\n"):before.index("      - name: Проверка запуска образа")]
+          health=p.read_text()
+          smoke=health[health.index("      - name: Проверка HTTP healthcheck"):]
+          needle="          test \"$(docker inspect -f '{{.State.Health.Status}}' submw-ci)\" = healthy\n"
+          assert smoke.count(needle) == 1
+          p.write_text(before[:before.index("  images:\n")]+image_steps+smoke.replace(needle,needle+"          "+marker+"\n"))
+          PY
+            git -C app add .github/workflows/ci.yml
+          fi
+          git -C app commit -m 'Combine QA release candidates'
+          git -C app log -6 --oneline
+          git -C app diff --check "$BASE" HEAD
+          docker build --pull -t qa:rsm app
+          docker build --pull -t qa:go app/go
+      - name: Start official Remnawave, PostgreSQL, Valkey and RSM on a private bridge
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          mkdir stage
+          cd stage
+          dbpw=$(openssl rand -hex 24)
+          hook=$(openssl rand -hex 32)
+          secret=$(openssl rand -hex 32)
+          gosecret=$(openssl rand -hex 16)
+          mkdir tls
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=qa-root -keyout tls/ca.key -out tls/ca.crt 2>/dev/null
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=panel.qa.test -keyout tls/edge.key -out tls/edge.csr 2>/dev/null
+          printf 'subjectAltName=DNS:panel.qa.test,DNS:rsm.qa.test\nextendedKeyUsage=serverAuth\n' >tls/edge.ext
+          openssl x509 -req -in tls/edge.csr -CA tls/ca.crt -CAkey tls/ca.key -CAcreateserial -days 1 -extfile tls/edge.ext -out tls/edge.crt
+          cat >panel.env <<ENV
+          APP_PORT=3000
+          METRICS_PORT=3001
+          API_INSTANCES=1
+          DATABASE_URL=postgresql://postgres:$dbpw@remnawave-db:5432/postgres
+          REDIS_SOCKET=/var/run/valkey/valkey.sock
+          APP_SECRET=$secret
+          PANEL_DOMAIN=panel.qa.test
+          FRONT_END_DOMAIN=panel.qa.test
+          SUB_PUBLIC_DOMAIN=panel.qa.test/api/sub
+          METRICS_USER=qa
+          METRICS_PASS=$secret
+          WEBHOOK_ENABLED=true
+          WEBHOOK_URL=http://wizard/webhook.php
+          WEBHOOK_SECRET_HEADER=$hook
+          IS_TELEGRAM_NOTIFICATIONS_ENABLED=false
+          BANDWIDTH_USAGE_NOTIFICATIONS_ENABLED=false
+          EXPIRATION_NOTIFICATIONS_ENABLED=false
+          NOT_CONNECTED_USERS_NOTIFICATIONS_ENABLED=false
+          ENV
+          cat > db.env <<ENV
+          POSTGRES_USER=postgres
+          POSTGRES_PASSWORD=$dbpw
+          POSTGRES_DB=postgres
+          TZ=UTC
+          ENV
+          cat > stack.yml <<'YAML'
+          services:
+            remnawave-db:
+              image: postgres:18.4
+              env_file: db.env
+              shm_size: 512mb
+              volumes: [db:/var/lib/postgresql]
+              healthcheck:
+                test: [CMD, pg_isready, "-U", postgres, "-d", postgres]
+                interval: 3s
+                retries: 20
+            valkey:
+              image: valkey/valkey:9-alpine
+              volumes: [socket:/var/run/valkey]
+              command: [valkey-server, "--save", "", "--appendonly", "no", "--unixsocket", /var/run/valkey/valkey.sock, "--unixsocketperm", "777", "--port", "0"]
+              healthcheck:
+                test: [CMD, valkey-cli, "-s", /var/run/valkey/valkey.sock, ping]
+                interval: 3s
+                retries: 20
+            panel:
+              image: remnawave/backend:3.4.11
+              env_file: panel.env
+              volumes: [socket:/var/run/valkey]
+              depends_on:
+                remnawave-db: {condition: service_healthy}
+                valkey: {condition: service_healthy}
+              healthcheck:
+                test: [CMD, curl, "-fsS", "http://127.0.0.1:3001/health"]
+                interval: 5s
+                timeout: 4s
+                start_period: 25s
+                retries: 35
+          networks:
+            default:
+              name: qa-panel-private
+              external: true
+          volumes:
+            db:
+            socket:
+          YAML
+          docker network create --internal qa-panel-private
+          docker compose -p rsm-e2e -f stack.yml up -d --wait --wait-timeout 210
+          panel_id=$(docker compose -p rsm-e2e -f stack.yml ps -q panel)
+          docker inspect -f 'Remnawave official image {{.Config.Image}}: {{.State.Health.Status}}' "$panel_id"
+          docker image inspect remnawave/backend:3.4.11 postgres:18.4 valkey/valkey:9-alpine -f '{{join .RepoTags ","}} {{join .RepoDigests ","}}'
+          docker run -d --name wizard --network qa-panel-private --health-interval=2s -e SUBMW_SCENARIO=panel -e SUBMW_PANEL_URL=https://panel.qa.test -e http_proxy=http://127.0.0.1:1 -e no_proxy=panel.qa.test,rsm.qa.test,submw-go,qa-subpage qa:rsm
+          docker cp tls/ca.crt wizard:/usr/local/share/ca-certificates/qa-root.crt
+          docker exec wizard update-ca-certificates
+          docker run -d --name submw-go --network qa-panel-private -e "SUBMW_GO_SECRET=$gosecret" qa:go
+          cat > edge.conf <<'NGINX'
+          ssl_certificate /tmp/edge.crt;
+          ssl_certificate_key /tmp/edge.key;
+          proxy_set_header Host $host;
+          proxy_set_header X-Forwarded-Host $host;
+          proxy_set_header X-Forwarded-Proto https;
+          proxy_set_header X-Forwarded-For $remote_addr;
+          server {
+              listen 443 ssl;
+              server_name panel.qa.test;
+              location / { proxy_pass http://panel:3000; }
+          }
+          server {
+              listen 443 ssl;
+              server_name rsm.qa.test;
+              location / { proxy_pass http://wizard; }
+          }
+          NGINX
+          docker run -d --name qa-edge --network qa-panel-private --network-alias rsm.qa.test --network-alias panel.qa.test -v "$PWD/edge.conf:/etc/nginx/conf.d/default.conf:ro" -v "$PWD/tls/edge.crt:/tmp/edge.crt:ro" -v "$PWD/tls/edge.key:/tmp/edge.key:ro" --entrypoint nginx qa:rsm -g 'daemon off;'
+          printf '%s\n%s\n' "$gosecret" "$hook" > wizard-secrets
+          for i in $(seq 1 50); do
+            if [[ $(docker inspect -f '{{.State.Health.Status}}' wizard) == healthy ]]; then break; fi
+            sleep 2
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' wizard)" = healthy
+          docker cp wizard-secrets wizard:/tmp/qa-secrets
+          rm -f wizard-secrets
+          echo "Isolated stack ready, RSM healthy with configured http_proxy and no loopback exclusion."
+      - name: Real panel registration, RSM HTTPS setup, synthetic subscription and Go bridge
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          docker exec -i wizard php <<'PHP'
+          <?php
+          declare(strict_types=1);
+          function need($ok,string $label): void { if (!$ok) throw new RuntimeException($label); echo "PASS: $label\n"; }
+          function handle() {
+              $c=curl_init();
+              curl_setopt_array($c,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>25,CURLOPT_COOKIEFILE=>'',CURLOPT_NOPROXY=>'*',CURLOPT_SSL_VERIFYPEER=>true,CURLOPT_SSL_VERIFYHOST=>2]);
+              return $c;
+          }
+          function req($c,string $uri,?string $payload=null,array $headers=[]): array {
+              curl_setopt_array($c,[CURLOPT_URL=>$uri,CURLOPT_HTTPHEADER=>$headers]);
+              if ($payload===null) curl_setopt($c,CURLOPT_HTTPGET,true);
+              else curl_setopt_array($c,[CURLOPT_POST=>true,CURLOPT_POSTFIELDS=>$payload]);
+              $body=curl_exec($c);
+              return [(int)curl_getinfo($c,CURLINFO_RESPONSE_CODE),(string)$body,curl_errno($c)];
+          }
+          function api($c,string $path,?array $payload=null,?string $auth=null): array {
+              $h=['Accept: application/json'];
+              if ($path==='/api/tokens') $h[]='X-Remnawave-Client-Type: browser';
+              if ($auth!==null) $h[]='Authorization: Bearer '.$auth;
+              if ($payload!==null) $h[]='Content-Type: application/json';
+              [$code,$body,$e]=req($c,'https://panel.qa.test'.$path,$payload===null?null:json_encode($payload,JSON_THROW_ON_ERROR),$h);
+              if ($code<200||$code>=300) {
+                  $o=json_decode($body,true);
+                  $m=$o['errorCode']??$o['code']??'none';
+                  throw new RuntimeException("Panel $path HTTP $code (curl $e; API code $m)");
+              }
+              $o=json_decode($body,true,512,JSON_THROW_ON_ERROR);
+              return $o['response'];
+          }
+          function state(): array {return json_decode(file_get_contents('/var/www/html/data/install.json'),true,512,JSON_THROW_ON_ERROR);}
+          $p=handle(); $c=handle();
+          $pw='Qa9'.bin2hex(random_bytes(16));
+          $j=api($p,'/api/auth/register',['username'=>'qaadmin','password'=>$pw])['accessToken'];
+          need(is_string($j)&&$j!=='','fresh superadmin registered on real Remnawave');
+          $tok=api($p,'/api/tokens',['name'=>'isolated-rsm','expiresInDays'=>1],$j)['token'];
+          $md=api($p,'/api/system/metadata',null,$tok);
+          need(($md['version']??'')==='3.4.11','actual panel version and API token');
+          $profile=api($p,'/api/config-profiles',['name'=>'QA empty inbound','config'=>[
+              'log'=>['loglevel'=>'warning'],
+              'inbounds'=>[['tag'=>'QA-VLESS','port'=>12345,'listen'=>'127.0.0.1','protocol'=>'vless','settings'=>['clients'=>[],'decryption'=>'none']]],
+              'outbounds'=>[['protocol'=>'blackhole','tag'=>'block']],
+          ]],$tok);
+          $in=api($p,'/api/config-profiles/inbounds',null,$tok)['inbounds'];
+          $in=array_values(array_filter($in,static fn($x)=>$x['profileUuid']===$profile['uuid']&&$x['tag']==='QA-VLESS'))[0]??null;
+          need(is_array($in),'explicit synthetic VLESS inbound created');
+          $sq=api($p,'/api/internal-squads',['name'=>'QA isolated squad','inbounds'=>[$in['uuid']]],$tok);
+          api($p,'/api/hosts',['inbound'=>['configProfileUuid'=>$in['profileUuid'],'configProfileInboundUuid'=>$in['uuid']],'remark'=>'QA TEST HOST','address'=>'192.0.2.42','port'=>443],$tok);
+          $u=api($p,'/api/users',['username'=>'rsm_test_user','expireAt'=>gmdate('Y-m-d\TH:i:s\Z',time()+86400*30),'activeInternalSquads'=>[$sq['uuid']]],$tok);
+          $short=$u['shortUuid'];
+          need(is_string($short)&&strlen($short)>=16,'live synthetic test user created through API');
+          [$go,$hook]=file('/tmp/qa-secrets',FILE_IGNORE_NEW_LINES);
+          $key=state()['key'];
+          $admin='https://rsm.qa.test/admin/index.php';
+          [$s]=req($c,$admin.'?'.$key);
+          need($s===302,'temporary installer key accepted over trusted QA TLS');
+          [$s,$b]=req($c,$admin);
+          need($s===200&&str_contains($b,'id="inst"'),'wizard form reached');
+          foreach([
+            ['mode'=>'panel'],
+            ['url'=>'https://panel.qa.test','token'=>$tok,'tls'=>'1'],
+            ['enabled'=>'0'],
+            ['secret'=>$hook],
+          ] as $i=>$fields) {
+              [$s]=req($c,$admin,http_build_query(['act'=>'next','_g'=>$key]+$fields),['Content-Type: application/x-www-form-urlencoded']);
+              $seen=state()['step'];
+              need($s===302&&$seen===['panel','subpage','webhook','admin'][$i],"wizard transition ".($i+1)." HTTP $s step $seen");
+          }
+          [$s]=req($c,$admin,http_build_query(['act'=>'next','_g'=>$key,'admin_user'=>'rsmadmin','admin_pass'=>$pw,'admin_pass2'=>$pw]),['Content-Type: application/x-www-form-urlencoded']);
+          need($s===200&&is_file('/var/www/html/data/config.php')&&!is_file('/var/www/html/data/install.json'),'installed RSM with configuration');
+          [$s,$b]=req($c,$admin);
+          preg_match('/name="csrf" value="([a-f0-9]+)"/',$b,$m);
+          need($s===200&&isset($m[1]),'admin login form');
+          [$s]=req($c,$admin,http_build_query(['csrf'=>$m[1],'user'=>'rsmadmin','pass'=>$pw]),['Content-Type: application/x-www-form-urlencoded']);
+          need($s===302,'successful admin sign-in');
+          $_SERVER['REQUEST_URI']='/'; $_SERVER['REMOTE_ADDR']='127.0.0.1';
+          require '/var/www/html/lib.php';
+          need(setting('remnawave_url','')==='https://panel.qa.test','panel configuration persisted');
+          set_setting('geoip_auto','0');
+          set_setting('go_secret',$go);
+          $g=null;
+          for($i=0;$i<12;$i++){if(is_array($g=go_hello($err)))break;sleep(1);}
+          need(is_array($g),'authenticated PHP-Go bridge responds');
+          $apple='prizrak-box/v2.0.0 (Apple Build; Prizrak-Core v1.19.34-r3)';
+          $linux='prizrak-box/v2.0.0 (Desktop Build; Linux OS; Prizrak-Core v1.19.34-r3)';
+          $subhandle=handle();
+          foreach([$apple,$linux] as $idx=>$ua) {
+              [$s,$body,$e]=req($subhandle,'https://rsm.qa.test/'.$short,null,['User-Agent: '.$ua]);
+              $raw=base64_decode(trim($body),true);
+              need($s===200 && (str_contains($body,'192.0.2.42')||(is_string($raw)&&str_contains($raw,'192.0.2.42'))),"synthetic generated subscription reached RSM for client ".($idx+1)." (HTTP $s; curl $e)");
+          }
+          $log=$pdb=db()->prepare('SELECT user_agent FROM request_log WHERE short_uuid=?');
+          $log->execute([$short]);
+          $ua=$log->fetchAll(PDO::FETCH_COLUMN);
+          foreach([$apple=>'ios',$linux=>'linux'] as $value=>$platform) {
+              need(in_array($value,$ua,true),"real request logged for $platform");
+              $app=reqlog_client($value);
+              need($app['key']==='prizrak-box'&&$app['ver']==='2.0.0'&&$app['os']===($platform==='linux'?'desktop':$platform),"one Prizrak-Box group, correct version/platform for $platform");
+          }
+          $eventUser=api($p,'/api/users',['username'=>'rsm_event_user','expireAt'=>gmdate('Y-m-d\TH:i:s\Z',time()+86400*30),'activeInternalSquads'=>[$sq['uuid']]],$tok);
+          $wh=db()->prepare("SELECT COUNT(*) FROM webhook_log WHERE short_uuid=? AND event='user.created'");
+          $seen=false;
+          for($i=0;$i<36;$i++){
+              $wh->execute([$eventUser['shortUuid']]);
+              if((int)$wh->fetchColumn()>0){$seen=true;break;}
+              sleep(1);
+          }
+          need($seen,'real panel user.created webhook signed and recorded by RSM');
+          file_put_contents('/tmp/qa-subpage.env',"REMNAWAVE_PANEL_URL=https://panel.qa.test\nREMNAWAVE_API_TOKEN=$tok\nNODE_EXTRA_CA_CERTS=/tmp/qa-ca.crt\nAPP_PORT=3010\n",LOCK_EX);
+          chmod('/tmp/qa-subpage.env',0600);
+          file_put_contents('/tmp/qa-short-id',$short,LOCK_EX);
+          unlink('/tmp/qa-secrets');
+          PHP
+      - name: Real optional subscription page through RSM
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          docker cp wizard:/tmp/qa-subpage.env stage/subpage.env
+          docker run -d --name qa-subpage --network qa-panel-private --env-file stage/subpage.env -v "$PWD/stage/tls/ca.crt:/tmp/qa-ca.crt:ro" remnawave/subscription-page:latest
+          rm stage/subpage.env
+          docker image inspect remnawave/subscription-page:latest -f '{{join .RepoDigests ","}}'
+          docker exec -i wizard php <<'PHP'
+          <?php
+          $_SERVER['REQUEST_URI']='/'; $_SERVER['REMOTE_ADDR']='127.0.0.1';
+          require '/var/www/html/lib.php';
+          require_once '/var/www/html/lib/install_probe.php';
+          $short=trim(file_get_contents('/tmp/qa-short-id'));
+          for($i=0;$i<20;$i++) {
+              $probe=inst_subpage_probe('http://qa-subpage:3010',$short);
+              if($probe['ok']) break;
+              sleep(2);
+          }
+          if(empty($probe['ok'])) throw new RuntimeException('Official subpage probe '.$probe['st']);
+          set_setting('subpage_external_url','http://qa-subpage:3010');
+          $c=curl_init('https://rsm.qa.test/'.$short);
+          curl_setopt_array($c,[CURLOPT_NOPROXY=>'*',CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>15,CURLOPT_USERAGENT=>'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36',CURLOPT_HTTPHEADER=>['Accept: text/html']]);
+          $body=curl_exec($c);
+          $status=curl_getinfo($c,CURLINFO_RESPONSE_CODE);
+          $ct=(string)curl_getinfo($c,CURLINFO_CONTENT_TYPE);
+          if($status!==200||!str_starts_with($ct,'text/html')||!is_string($body)||strlen($body)<100) throw new RuntimeException("External subscription page through RSM HTTP $status");
+          echo "PASS: actual subscription-page produced HTML through RSM for live-panel synthetic account",PHP_EOL;
+          unlink('/tmp/qa-subpage.env');
+          unlink('/tmp/qa-short-id');
+          PHP
+      - name: Clean up all isolated containers and database storage
+        if: always()
+        shell: bash
+        run: |
+          docker rm -f qa-edge wizard submw-go qa-subpage >/dev/null 2>&1 || true
+          if test -f stage/stack.yml; then (cd stage; docker compose -p rsm-e2e -f stack.yml down -v --remove-orphans); fi
+          docker network rm qa-panel-private >/dev/null 2>&1 || true
+          rm -rf stage
