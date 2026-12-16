@@ -1,0 +1,300 @@
+name: RSM ARM64 and defensive checks
+on:
+  push:
+    branches: [qa/rsm-upstream-sync-20261216]
+permissions:
+  contents: read
+env:
+  BASE: 230b4c836f7bc9b98398ca89df893b125da5743e
+  PHP_HEAD: 79c8e7972909e9812c4ececa439c439fff12d056
+  HEALTH_HEAD: cfc76aff96009739465e58b0672601bcf5c76115
+jobs:
+  arm:
+    name: ARM64 - ${{ matrix.variant }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [upstream, php86, health, combined]
+    env:
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - name: Build and verify actual ARM64 images
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git init -q source
+          git -C source config user.name "Isolated QA"
+          git -C source config user.email "qa@invalid"
+          git -C source fetch --no-tags https://github.com/Mrvibecodic/remnawave-subscription-middleware.git "$BASE"
+          git -C source fetch --no-tags https://github.com/Leonid-Perkin/remnawave-subscription-middleware.git "$PHP_HEAD" "$HEALTH_HEAD"
+          git -C source switch --detach "$BASE"
+          cd source
+          if [[ $VARIANT = php86 || $VARIANT = combined ]]; then git merge --no-edit "$PHP_HEAD"; fi
+          if [[ $VARIANT = health ]]; then git merge --no-edit "$HEALTH_HEAD"; fi
+          if [[ $VARIANT = combined ]]; then
+            if ! git merge --no-commit "$HEALTH_HEAD"; then
+              test "$(git diff --name-only --diff-filter=U)" = .github/workflows/ci.yml
+              git checkout --ours .github/workflows/ci.yml
+              git add .github/workflows/ci.yml
+            fi
+            git commit -m 'Combine pinned drafts for diagnostic QA'
+          fi
+          uname -m
+          docker build --pull -t qa:arm-go go
+          docker build --pull -t qa:arm-rsm .
+          test "$(docker image inspect -f '{{.Architecture}}' qa:arm-rsm)" = arm64
+          test "$(docker image inspect -f '{{.Architecture}}' qa:arm-go)" = arm64
+          docker run --rm --entrypoint php qa:arm-rsm -v
+          docker run --rm --entrypoint php-fpm qa:arm-rsm -t
+          docker run --rm --entrypoint nginx qa:arm-rsm -t
+          docker run -d --name qa-arm --network none -e SUBMW_SCENARIO=standalone qa:arm-rsm
+          trap 'docker rm -f qa-arm >/dev/null' EXIT
+          for i in $(seq 1 50); do
+            if [[ $(docker inspect -f '{{.State.Health.Status}}' qa-arm) == healthy ]]; then break; fi
+            sleep 2
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' qa-arm)" = healthy
+          docker exec qa-arm php -r '$c=curl_init("http://127.0.0.1/admin/");curl_setopt_array($c,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>5]);$b=curl_exec($c);exit(curl_getinfo($c,CURLINFO_RESPONSE_CODE)===403 && str_contains((string)$b,"Откройте прослойку по домену")?0:1);'
+          if [[ $VARIANT = health || $VARIANT = combined ]]; then
+            docker exec qa-arm php -r '$c=curl_init("http://127.0.0.1/_submw_health");curl_setopt_array($c,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>3]);$b=curl_exec($c);exit(curl_getinfo($c,CURLINFO_RESPONSE_CODE)===200&&$b==="ok"?0:1);'
+          fi
+          echo "ARM64 native build and runtime assertions passed: $VARIANT"
+  trivy:
+    name: Trivy comparative image scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Build and scan without publishing any image or raw security report
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git init -q source
+          git -C source config user.name "Isolated QA"
+          git -C source config user.email "qa@invalid"
+          git -C source fetch --no-tags https://github.com/Mrvibecodic/remnawave-subscription-middleware.git "$BASE"
+          git -C source fetch --no-tags https://github.com/Leonid-Perkin/remnawave-subscription-middleware.git "$PHP_HEAD" "$HEALTH_HEAD"
+          git -C source switch --detach "$BASE"
+          cd source
+          git worktree add --detach ../base "$BASE"
+          git worktree add --detach ../php86 "$BASE"
+          git worktree add --detach ../health "$BASE"
+          git -C ../php86 merge --no-edit "$PHP_HEAD"
+          git -C ../health merge --no-edit "$HEALTH_HEAD"
+          git merge --no-edit "$PHP_HEAD"
+          if ! git merge --no-commit "$HEALTH_HEAD"; then
+            test "$(git diff --name-only --diff-filter=U)" = .github/workflows/ci.yml
+            git checkout --ours .github/workflows/ci.yml
+            git add .github/workflows/ci.yml
+          fi
+          git commit -m 'Combine pinned drafts for diagnostic QA'
+          cd ..
+          mkdir -p scan cache
+          scanner=aquasec/trivy:0.77.0
+          docker pull "$scanner"
+          docker image inspect -f '{{json .RepoDigests}}' "$scanner"
+          for v in base php86 health source; do
+            docker build --pull -t "qa:$v" "$v"
+            docker image inspect "qa:$v" --format '{{.Id}} {{.Size}}'
+            docker save "qa:$v" -o scan/image.tar
+            docker run --rm -v "$PWD/scan:/scan:ro" -v "$PWD/cache:/root/.cache/" "$scanner" image --scanners vuln --format json --input /scan/image.tar >"scan/$v.json"
+            rm scan/image.tar
+          done
+          python3 - trivy <<'PY'
+          import collections, json, pathlib, sys
+          scanner=sys.argv[1]
+          def sightings(name):
+              d=json.loads(pathlib.Path(f"scan/{name}.json").read_text())
+              if scanner == "trivy":
+                  return {(i["VulnerabilityID"],i["PkgName"],i["InstalledVersion"]):i["Severity"].upper()
+                          for r in d.get("Results",[]) for i in (r.get("Vulnerabilities") or [])}
+              return {(i["vulnerability"]["id"], i["artifact"]["name"],i["artifact"]["version"]):
+                      i["vulnerability"]["severity"].upper() for i in d["matches"]}
+          base=sightings("base")
+          baseline=set(base)
+          for v in ("base","php86","health","source"):
+              x=sightings(v)
+              print(json.dumps({"variant":v,"severity":collections.Counter(x.values()),
+                  "matched_packages_added":collections.Counter(x[k] for k in set(x)-baseline),
+                  "matched_packages_removed":collections.Counter(base[k] for k in baseline-set(x))},sort_keys=True))
+          PY
+          rm -f scan/*.json
+  grype:
+    name: Grype comparative image scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Build and scan without publishing any image or raw security report
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git init -q source
+          git -C source config user.name "Isolated QA"
+          git -C source config user.email "qa@invalid"
+          git -C source fetch --no-tags https://github.com/Mrvibecodic/remnawave-subscription-middleware.git "$BASE"
+          git -C source fetch --no-tags https://github.com/Leonid-Perkin/remnawave-subscription-middleware.git "$PHP_HEAD" "$HEALTH_HEAD"
+          git -C source switch --detach "$BASE"
+          cd source
+          git worktree add --detach ../base "$BASE"
+          git worktree add --detach ../php86 "$BASE"
+          git worktree add --detach ../health "$BASE"
+          git -C ../php86 merge --no-edit "$PHP_HEAD"
+          git -C ../health merge --no-edit "$HEALTH_HEAD"
+          git merge --no-edit "$PHP_HEAD"
+          if ! git merge --no-commit "$HEALTH_HEAD"; then
+            test "$(git diff --name-only --diff-filter=U)" = .github/workflows/ci.yml
+            git checkout --ours .github/workflows/ci.yml
+            git add .github/workflows/ci.yml
+          fi
+          git commit -m 'Combine pinned drafts for diagnostic QA'
+          cd ..
+          mkdir -p scan cache
+          scanner=anchore/grype:v0.122.1
+          if ! docker pull "$scanner"; then scanner=anchore/grype:0.122.1; docker pull "$scanner"; fi
+          docker image inspect -f '{{json .RepoDigests}}' "$scanner"
+          for v in base php86 health source; do
+            docker build --pull -t "qa:$v" "$v"
+            docker image inspect "qa:$v" --format '{{.Id}} {{.Size}}'
+            docker save "qa:$v" -o scan/image.tar
+            docker run --rm -e GRYPE_DB_CACHE_DIR=/cache -v "$PWD/scan:/scan:ro" -v "$PWD/cache:/cache" "$scanner" docker-archive:/scan/image.tar -o json >"scan/$v.json"
+            rm scan/image.tar
+          done
+          python3 - grype <<'PY'
+          import collections, json, pathlib, sys
+          scanner=sys.argv[1]
+          def sightings(name):
+              d=json.loads(pathlib.Path(f"scan/{name}.json").read_text())
+              if scanner == "trivy":
+                  return {(i["VulnerabilityID"],i["PkgName"],i["InstalledVersion"]):i["Severity"].upper()
+                          for r in d.get("Results",[]) for i in (r.get("Vulnerabilities") or [])}
+              return {(i["vulnerability"]["id"], i["artifact"]["name"],i["artifact"]["version"]):
+                      i["vulnerability"]["severity"].upper() for i in d["matches"]}
+          base=sightings("base")
+          baseline=set(base)
+          for v in ("base","php86","health","source"):
+              x=sightings(v)
+              print(json.dumps({"variant":v,"severity":collections.Counter(x.values()),
+                  "matched_packages_added":collections.Counter(x[k] for k in set(x)-baseline),
+                  "matched_packages_removed":collections.Counter(base[k] for k in baseline-set(x))},sort_keys=True))
+          PY
+          rm -f scan/*.json
+  static:
+    name: Gitleaks and infrastructure lints
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Comparative static checks
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git init -q source
+          git -C source config user.name "Isolated QA"
+          git -C source config user.email "qa@invalid"
+          git -C source fetch --no-tags https://github.com/Mrvibecodic/remnawave-subscription-middleware.git "$BASE"
+          git -C source fetch --no-tags https://github.com/Leonid-Perkin/remnawave-subscription-middleware.git "$PHP_HEAD" "$HEALTH_HEAD"
+          git -C source switch --detach "$BASE"
+          cd source
+          git worktree add --detach ../base "$BASE"
+          git merge --no-edit "$PHP_HEAD"
+          if ! git merge --no-commit "$HEALTH_HEAD"; then
+            test "$(git diff --name-only --diff-filter=U)" = .github/workflows/ci.yml
+            git checkout --ours .github/workflows/ci.yml
+            git add .github/workflows/ci.yml
+          fi
+          git commit -m 'Combine pinned drafts for diagnostic QA'
+          git diff --check "$BASE" HEAD
+          cd ..
+          status=0
+          docker pull ghcr.io/gitleaks/gitleaks:v8.30.1
+          rc=0
+          docker run --rm -v "$PWD/source:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1 git /repo --log-opts "$BASE..HEAD" --redact=100 --no-banner >/tmp/leaks.log 2>&1 || rc=$?
+          echo "Gitleaks (changes only) exit=$rc; raw output not published"
+          if [[ $rc != 0 ]]; then status=1; fi
+          for v in base source; do
+            echo "## $v"
+            if command -v shellcheck >/dev/null; then
+              set +e
+              shellcheck "$v/docker/entrypoint.sh"
+              rc=$?
+              set -e
+              echo "ShellCheck exit=$rc"
+            else
+              echo "ShellCheck unavailable"
+              status=1
+            fi
+            docker run --rm -i hadolint/hadolint:v2.14.0 <"$v/Dockerfile" || echo "Hadolint exit=$?"
+            docker run --rm -v "$PWD/$v:/repo:ro" -w /repo rhysd/actionlint:latest -color=false || echo "actionlint exit=$?"
+          done
+          exit "$status"
+  govuln:
+    name: Go vulnerability analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - name: Fetch pinned sources
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git init -q source
+          git -C source config user.name "Isolated QA"
+          git -C source config user.email "qa@invalid"
+          git -C source fetch --no-tags https://github.com/Mrvibecodic/remnawave-subscription-middleware.git "$BASE"
+          git -C source fetch --no-tags https://github.com/Leonid-Perkin/remnawave-subscription-middleware.git "$PHP_HEAD" "$HEALTH_HEAD"
+          git -C source switch --detach "$BASE"
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: source/go/go.mod
+          cache: false
+      - name: Analyze unchanged Go code with official scanner
+        shell: bash
+        working-directory: source/go
+        run: |
+          set -Eeuo pipefail
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          scanner="$(go env GOPATH)/bin/govulncheck"
+          "$scanner" -version
+          test -z "$(git diff --name-only "$BASE" "$PHP_HEAD" -- .)" || echo "Review Go diff versus PHP head separately"
+          "$scanner" -json ./... >"$RUNNER_TEMP/go-vuln.json"
+          python3 -c 'import json,sys; s=open(sys.argv[1]).read().lstrip(); d=json.JSONDecoder(); n=0; exec("while s:\n x,k=d.raw_decode(s); n+=int(\"finding\" in x); s=s[k:].lstrip()"); print("Go vulnerability findings:",n)' "$RUNNER_TEMP/go-vuln.json"
+  phpstan:
+    name: PHPStan baseline comparison
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Fetch pinned sources
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git init -q source
+          git -C source config user.name "Isolated QA"
+          git -C source config user.email "qa@invalid"
+          git -C source fetch --no-tags https://github.com/Mrvibecodic/remnawave-subscription-middleware.git "$BASE"
+          git -C source fetch --no-tags https://github.com/Leonid-Perkin/remnawave-subscription-middleware.git "$PHP_HEAD" "$HEALTH_HEAD"
+          git -C source switch --detach "$BASE"
+          cd source
+          git worktree add --detach ../base "$BASE"
+          git merge --no-edit "$PHP_HEAD"
+          if ! git merge --no-commit "$HEALTH_HEAD"; then
+            test "$(git diff --name-only --diff-filter=U)" = .github/workflows/ci.yml
+            git checkout --ours .github/workflows/ci.yml
+            git add .github/workflows/ci.yml
+          fi
+          git commit -m 'Combine pinned drafts for static QA'
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.6'
+          extensions: pdo_sqlite, pdo_mysql, curl, mbstring, dom, sodium
+          tools: phpstan
+          coverage: none
+      - name: Compare counts without publishing raw findings
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          phpstan --version
+          for v in base source; do
+            rc=0
+            (cd "$v"; phpstan analyse --no-progress --level=0 --memory-limit=512M --error-format=json lib admin index.php) >"$RUNNER_TEMP/$v-phpstan.json" 2>"$RUNNER_TEMP/$v-phpstan.stderr" || rc=$?
+            python3 -c 'import json,sys; x=json.load(open(sys.argv[2])); print(sys.argv[1],x["totals"])' "$v" "$RUNNER_TEMP/$v-phpstan.json"
+            echo "PHPStan exit $rc for $v"
+          done

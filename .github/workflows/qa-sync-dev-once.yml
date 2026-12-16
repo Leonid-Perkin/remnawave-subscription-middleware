@@ -1,0 +1,32 @@
+name: Synchronize authorized fork dev without publication
+on:
+  push:
+    branches: [qa/rsm-upstream-sync-20261216]
+    paths: [.github/workflows/qa-sync-dev-once.yml]
+permissions:
+  contents: read
+jobs:
+  sync:
+    if: github.repository == 'Leonid-Perkin/remnawave-subscription-middleware' && github.ref == 'refs/heads/qa/rsm-upstream-sync-20261216'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Fast-forward only the authorized dev ref with the workflow token
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          expected=cc6f884ad88207f0ebe02d7e9b64e9569ac41bf2
+          target=230b4c836f7bc9b98398ca89df893b125da5743e
+          remote=$(git ls-remote https://github.com/Mrvibecodic/remnawave-subscription-middleware.git refs/heads/dev | cut -f1)
+          [[ "$remote" == "$target" ]] || { echo 'Upstream changed; do not move dev'; exit 1; }
+          current=$(gh api repos/Leonid-Perkin/remnawave-subscription-middleware/git/ref/heads/dev --jq .object.sha)
+          if [[ "$current" != "$target" ]]; then
+            [[ "$current" == "$expected" ]] || { echo 'Fork dev changed; do not move it'; exit 1; }
+            gh api --method PATCH repos/Leonid-Perkin/remnawave-subscription-middleware/git/refs/heads/dev -f sha="$target" -F force=false --jq .object.sha
+          fi
+          [[ "$(gh api repos/Leonid-Perkin/remnawave-subscription-middleware/git/ref/heads/dev --jq .object.sha)" == "$target" ]]
+          echo "SYNC VERIFIED: $target"

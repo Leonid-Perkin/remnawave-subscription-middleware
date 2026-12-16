@@ -1,0 +1,115 @@
+name: RSM install wizard QA
+on:
+  push:
+    branches: [qa/rsm-upstream-sync-20261216]
+    paths: [.github/workflows/qa-install-wizard.yml]
+permissions:
+  contents: read
+jobs:
+  wizard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: cfc76aff96009739465e58b0672601bcf5c76115
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Apply the exact synchronized upstream revision
+        run: |
+          git fetch --no-tags https://github.com/Mrvibecodic/remnawave-subscription-middleware.git 230b4c836f7bc9b98398ca89df893b125da5743e
+          git -c user.name=QA -c user.email=qa@invalid merge --no-edit 230b4c836f7bc9b98398ca89df893b125da5743e
+          git merge-base --is-ancestor 230b4c836f7bc9b98398ca89df893b125da5743e HEAD
+      - run: |
+          set -eux
+          docker build --pull -t rsm-qa .
+          docker network create --internal rsm-install-net
+          cat > mock.php <<'PHP'
+          <?php
+          header('Content-Type: application/json');
+          $path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
+          $data=match($path) {
+              '/api/system/metadata' => ['version'=>'3.4.11'],
+              '/api/system/configuration' => ['webhook'=>['enabled'=>true]],
+              '/api/users' => ['users'=>[], 'total'=>0],
+              default => [],
+          };
+          echo json_encode(['response'=>$data]);
+          PHP
+          docker run -d --name mock-panel --network rsm-install-net -v "$PWD/mock.php:/tmp/mock.php:ro" --entrypoint php rsm-qa -S 0.0.0.0:3000 /tmp/mock.php
+          docker run -d --name wizard --network rsm-install-net --health-interval=2s -e SUBMW_SCENARIO=panel -e SUBMW_PANEL_URL=http://mock-panel:3000 rsm-qa
+          for i in $(seq 1 50); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' wizard)" != healthy ] || break
+            sleep 1
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' wizard)" = healthy
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=rsm.qa.test -keyout edge.key -out edge.crt
+          cat > edge.conf <<'NGINX'
+          server {
+              listen 443 ssl;
+              ssl_certificate /tmp/edge.crt;
+              ssl_certificate_key /tmp/edge.key;
+              location / {
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Forwarded-Proto https;
+                  proxy_pass http://wizard;
+              }
+          }
+          NGINX
+          docker run -d --name edge --network rsm-install-net --network-alias rsm.qa.test -v "$PWD/edge.conf:/etc/nginx/conf.d/default.conf:ro" -v "$PWD/edge.crt:/tmp/edge.crt:ro" -v "$PWD/edge.key:/tmp/edge.key:ro" --entrypoint nginx rsm-qa -g 'daemon off;'
+          for i in $(seq 1 10); do
+            if docker exec wizard php -r '$c=curl_init("https://rsm.qa.test/"); curl_setopt_array($c,[CURLOPT_SSL_VERIFYPEER=>false,CURLOPT_SSL_VERIFYHOST=>0,CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>2]);exit(curl_exec($c)!==false?0:1);'; then break; fi
+            sleep 1
+          done
+          docker exec -i wizard php <<'PHP'
+          <?php
+          function need($check,$msg){ if(!$check){fwrite(STDERR,"FAIL: $msg\n"); exit(1);} echo "PASS: $msg\n"; }
+          function state(){return json_decode(file_get_contents('/var/www/html/data/install.json'),true);}
+          $key=state()['key'];
+          $c=curl_init();
+          curl_setopt_array($c,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>25,CURLOPT_COOKIEFILE=>'',CURLOPT_SSL_VERIFYPEER=>false,CURLOPT_SSL_VERIFYHOST=>0,CURLOPT_NOPROXY=>'*']);
+          function req($query='',?array $form=null){
+            global $c;
+            curl_setopt($c,CURLOPT_URL,'https://rsm.qa.test/admin/index.php'.$query);
+            if($form!==null){curl_setopt($c,CURLOPT_POST,true);curl_setopt($c,CURLOPT_POSTFIELDS,http_build_query($form));}
+            else {curl_setopt($c,CURLOPT_HTTPGET,true);}
+            $b=curl_exec($c);
+            return [(int)curl_getinfo($c,CURLINFO_RESPONSE_CODE),(string)$b];
+          }
+          [$status,$body]=req('?'.$key);
+          need($status===302,'temporary installer key accepted');
+          [$status,$body]=req();
+          need($status===200 && str_contains($body,'id="inst"'),"wizard reachable by synthetic host (HTTP $status)");
+          foreach([
+            ['mode'=>'panel'],
+            ['url'=>'http://mock-panel:3000','token'=>str_repeat('a',64),'tls'=>'0'],
+            ['enabled'=>'0'],
+            ['secret'=>str_repeat('b',64)],
+          ] as $i=>$fields){
+            [$status,$body]=req('',['act'=>'next','_g'=>$key]+$fields);
+            $seen=state()['step'];
+            need($status===302 && $seen===['panel','subpage','webhook','admin'][$i],"wizard transition ".($i+1)." HTTP $status step $seen");
+          }
+          [$status,$body]=req('',['act'=>'next','_g'=>$key,'admin_user'=>'qaadmin','admin_pass'=>'Synthetic-QA-password!','admin_pass2'=>'Synthetic-QA-password!']);
+          $configPath='/var/www/html/data/config.php';
+          need($status===200 && is_file($configPath) && !is_file('/var/www/html/data/install.json'),'finalized config and removed setup state');
+          $cfg=require $configPath;
+          $db=new PDO('sqlite:'.$cfg['db']['path']);
+          need(($cfg['installed']??false) && ($cfg['admin_user']??'')==='qaadmin' && password_verify('Synthetic-QA-password!',$cfg['admin_pass_hash']),'admin credential stored as usable digest');
+          $q=$db->query("SELECT v FROM settings WHERE k='remnawave_url'");
+          need($q->fetchColumn()==='http://mock-panel:3000','synthetic panel configuration persisted in SQLite');
+          [$status,$body]=req();
+          preg_match('/name="csrf" value="([a-f0-9]+)"/',$body,$matches);
+          need($status===200 && isset($matches[1]),'login form with CSRF');
+          [$status,$body]=req('', ['csrf'=>$matches[1],'user'=>'qaadmin','pass'=>'Synthetic-QA-password!']);
+          need($status===302,'admin login accepted');
+          PHP
+      - name: Post-install liveness after mock panel stopped
+        run: |
+          set -eux
+          docker stop mock-panel
+          sleep 8
+          test "$(docker inspect -f '{{.State.Health.Status}}' wizard)" = healthy
+          echo 'Installed app remains live while synthetic panel is offline.'
+      - if: always()
+        run: docker rm -f edge wizard mock-panel 2>/dev/null || true

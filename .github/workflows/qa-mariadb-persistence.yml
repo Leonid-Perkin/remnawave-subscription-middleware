@@ -1,0 +1,161 @@
+name: RSM MariaDB Docker QA
+on:
+  push:
+    branches: [qa/rsm-upstream-sync-20261216]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  persistence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch pinned upstream
+        run: git fetch --no-tags https://github.com/Mrvibecodic/remnawave-subscription-middleware.git 230b4c836f7bc9b98398ca89df893b125da5743e
+      - name: MariaDB lifecycle and encrypted cross-restore
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          trap 'docker ps -a; for c in maria maria-rollback app84 app86 appsq rollback84; do docker logs --tail 20 "$c" 2>/dev/null || true; done' ERR
+          git worktree add --detach /tmp/rsm84 230b4c836f7bc9b98398ca89df893b125da5743e
+          git fetch --no-tags https://github.com/Leonid-Perkin/remnawave-subscription-middleware.git 79c8e7972909e9812c4ececa439c439fff12d056
+          git worktree add --detach /tmp/rsm86 79c8e7972909e9812c4ececa439c439fff12d056
+          git -C /tmp/rsm86 -c user.name=QA -c user.email=qa@invalid merge --no-edit 230b4c836f7bc9b98398ca89df893b125da5743e
+          docker build --quiet -t rsm-qa84 /tmp/rsm84 & a=$!
+          docker build --quiet -t rsm-qa86 /tmp/rsm86 & b=$!
+          wait "$a"; wait "$b"
+          docker network create --internal rsm-isolated
+          docker pull mariadb:11.8.10
+          start_db() {
+           docker run -d --name "$1" --network rsm-isolated -v "$1-db:/var/lib/mysql" -e MARIADB_ROOT_PASSWORD=qa-only-root -e MARIADB_DATABASE=submw -e MARIADB_USER=submw -e MARIADB_PASSWORD=qa-only mariadb:11.8.10
+           for i in $(seq 1 90); do
+            if docker exec "$1" healthcheck.sh --connect --innodb_initialized >/dev/null 2>&1; then return; fi
+            sleep 1
+           done
+           return 1
+          }
+          start_app() {
+           docker run -d --name "$1" --network rsm-isolated -v "$2:/var/www/html/data" -e SUBMW_SCENARIO=standalone -e SUBMW_TEST_IPINFO=http://127.0.0.1:9/ -e SUBMW_TEST_GEOSRC=http://127.0.0.1:9/ "$3"
+           for i in $(seq 1 40); do
+             if docker exec "$1" php -r 'exit(@fsockopen("127.0.0.1",80)?0:1);'; then return; fi
+             sleep 1
+           done
+           return 1
+          }
+          cat >/tmp/rsm-qa.php <<'PHP'
+          <?php
+          $_SERVER['REQUEST_URI']='/'; $_SERVER['REMOTE_ADDR']='127.0.0.1';
+          chdir('/var/www/html');
+          require 'lib.php';
+          $a=$argv[1]; $arg=$argv[2]??'';
+          function must($v,$m) {if (!$v) throw new RuntimeException($m); }
+          if ($a==='seed') {
+           $db=$arg==='sqlite'?['driver'=>'sqlite','path'=>__DIR__.'/unused']:['driver'=>'mysql','host'=>$arg,'port'=>3306,'name'=>'submw','user'=>'submw','pass'=>'qa-only','charset'=>'utf8mb4'];
+           if ($arg==='sqlite') $db['path']='/var/www/html/data/submw.sqlite';
+           $hash=password_hash('qa-synthetic-password',PASSWORD_DEFAULT);
+           $c=['installed'=>true,'db'=>$db,'admin_user'=>'qa-synthetic','admin_pass_hash'=>$hash];
+           file_put_contents(config_path(),"<?php return ".var_export($c,true).";");
+           foreach (install_statements() as $s) db()->exec($s);
+           foreach (install_seed_values() as $k=>$v) set_setting($k,$v);
+           set_setting('geoip_auto','0');
+           set_setting('service_name','rsm-qa-data «Метка» 🚀');
+           chmod(config_path(),0640);
+           echo 'SEEDED '.db_driver().' '.PHP_VERSION.PHP_EOL;
+          } elseif ($a==='mark') {
+            set_setting('service_name',$arg);
+          } elseif ($a==='verify') {
+           must(db() && is_installed() && db_driver()===$arg,'DB/config');
+           must(setting('service_name')===($argv[3]??'rsm-qa-data «Метка» 🚀'),'marker');
+           must((cfg()['admin_user']??'')==='qa-synthetic' && password_verify('qa-synthetic-password',cfg()['admin_pass_hash']??''),'persisted admin credential');
+           echo 'VERIFIED '.db_driver().' '.PHP_VERSION.' '.hash('sha256',setting('service_name')).PHP_EOL;
+          } elseif ($a==='backup') {
+           $f=backup_create('manual','qa-encrypted-pass',false,null,$err);
+           must(is_string($f)&&$f!=='','backup '.$err);
+           echo backup_dir().'/'.$f;
+          } elseif ($a==='restore') {
+           $r=backup_restore($arg,'qa-encrypted-pass',[],null,$err);
+           must(is_array($r),'restore '.$err);
+           echo 'RESTORED '.db_driver().' skipped='.json_encode($r['skipped']??[]).PHP_EOL;
+          } elseif ($a==='hold') {
+           $h=backup_lock($err);
+           must(is_resource($h),'lock '.$err);
+           file_put_contents('/tmp/lock-ready','1');
+           sleep(12);
+           backup_unlock($h);
+          } elseif ($a==='busy') {
+           $f=backup_create('manual','qa-encrypted-pass',false,null,$err);
+           must($f==='' && $err===BK_BUSY,'expected backup busy');
+           $r=backup_restore($arg,'qa-encrypted-pass',[],null,$err);
+           must($r===null && $err===BK_BUSY,'expected restore busy');
+           echo 'CONTENTION backup and restore rejected as busy'.PHP_EOL;
+          } elseif ($a==='backup-dir') {
+           echo backup_dir_ready();
+          }
+          PHP
+          put_qa() { docker cp /tmp/rsm-qa.php "$1:/tmp/rsm-qa.php"; }
+          qa() { local c="$1"; shift; docker exec -u www-data "$c" php -d display_errors=stderr -d error_reporting=-1 /tmp/rsm-qa.php "$@"; }
+          start_db maria
+          start_app app84 rsm-main rsm-qa84
+          put_qa app84
+          qa app84 seed maria
+          qa app84 verify mysql
+          docker exec app84 sha256sum /var/www/html/data/config.php | cut -d' ' -f1 >/tmp/config-before.sha
+          docker stop app84
+          docker run --rm --entrypoint tar -v rsm-main:/from:ro -v /tmp:/snapshot rsm-qa84 -C /from -cf /snapshot/rsm-original-data.tar .
+          docker exec maria mariadb-dump -uroot -pqa-only-root --single-transaction --skip-comments --order-by-primary submw >/tmp/rsm-original.sql
+          test -s /tmp/rsm-original.sql
+          sha256sum /tmp/rsm-original.sql
+          start_app app86 rsm-main rsm-qa86
+          put_qa app86
+          qa app86 verify mysql
+          docker restart app86
+          qa app86 verify mysql
+          docker exec app86 sha256sum /var/www/html/data/config.php | cut -d' ' -f1 | diff /tmp/config-before.sha -
+          docker exec maria mariadb -N -uroot -pqa-only-root -e 'SELECT VERSION()'
+          qa app86 mark 'MariaDB after upgrade 🚀'
+          qa app86 verify mysql 'MariaDB after upgrade 🚀'
+          f=$(qa app86 backup)
+          name=$(basename "$f")
+          docker cp "app86:$f" "/tmp/$name"
+          sha256sum "/tmp/$name"
+          docker stop app86
+          start_db maria-rollback
+          docker exec -i maria-rollback mariadb -uroot -pqa-only-root submw </tmp/rsm-original.sql
+          docker run --rm --entrypoint tar -v rsm-rollback:/to -v /tmp:/snapshot:ro rsm-qa84 -C /to -xf /snapshot/rsm-original-data.tar
+          start_app rollback84 rsm-rollback rsm-qa84
+          put_qa rollback84
+          docker exec -u 0 rollback84 sed -i "s/'maria'/'maria-rollback'/" /var/www/html/data/config.php
+          qa rollback84 verify mysql
+          echo 'PASS PHP 8.4 -> 8.6 persistence, retained credentials, restart and PHP 8.4 rollback on separately restored consistent SQL + volume snapshot'
+          docker start app86
+          docker exec -d -u www-data app86 php /tmp/rsm-qa.php hold
+          for i in $(seq 1 10); do if docker exec app86 test -f /tmp/lock-ready; then break; fi; sleep 1; done
+          docker exec app86 test -f /tmp/lock-ready
+          qa app86 busy "$name"
+          sleep 13
+          qa app86 backup >/dev/null
+          echo 'PASS backup lock cleared, new encrypted backup succeeds'
+          start_app appsq rsm-cross rsm-qa86
+          put_qa appsq
+          qa appsq seed sqlite
+          dir=$(qa appsq backup-dir)
+          docker cp "/tmp/$name" "appsq:$dir/$name"
+          docker exec -u 0 appsq chown "www-data:www-data" "$dir/$name"
+          qa appsq restore "$name"
+          qa appsq verify sqlite 'MariaDB after upgrade 🚀'
+          echo 'PASS encrypted MariaDB -> SQLite restore'
+          qa appsq mark 'SQLite source mirror ✅'
+          qa appsq verify sqlite 'SQLite source mirror ✅'
+          f=$(qa appsq backup)
+          name=$(basename "$f")
+          docker cp "appsq:$f" "/tmp/$name"
+          dir=$(qa app86 backup-dir)
+          docker cp "/tmp/$name" "app86:$dir/$name"
+          docker exec -u 0 app86 chown "www-data:www-data" "$dir/$name"
+          qa app86 restore "$name"
+          qa app86 verify mysql 'SQLite source mirror ✅'
+          echo 'PASS encrypted SQLite -> MariaDB restore'

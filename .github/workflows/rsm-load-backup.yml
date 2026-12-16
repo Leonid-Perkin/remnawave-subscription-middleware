@@ -1,0 +1,173 @@
+name: RSM load and encrypted backup
+on:
+  push:
+    branches: [qa/rsm-upstream-sync-20261216]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      BASE: 230b4c836f7bc9b98398ca89df893b125da5743e
+      PHP_HEAD: 79c8e7972909e9812c4ececa439c439fff12d056
+      HEALTH_HEAD: cfc76aff96009739465e58b0672601bcf5c76115
+    steps:
+      - name: Build four variants on the same host
+        shell: bash
+        run: |
+          git init -q repo
+          cd repo
+          git config user.name "Isolated QA"
+          git config user.email "qa@invalid"
+          git fetch --no-tags https://github.com/Mrvibecodic/remnawave-subscription-middleware.git "$BASE"
+          git fetch --no-tags https://github.com/Leonid-Perkin/remnawave-subscription-middleware.git "$PHP_HEAD" "$HEALTH_HEAD"
+          git switch --detach "$BASE"
+          git worktree add --detach ../base "$BASE"
+          git worktree add --detach ../php86 "$BASE"
+          git worktree add --detach ../health "$BASE"
+          git -C ../php86 merge --no-edit "$PHP_HEAD"
+          git -C ../health merge --no-edit "$HEALTH_HEAD"
+          git merge --no-edit "$PHP_HEAD"
+          if ! git merge --no-commit "$HEALTH_HEAD"; then
+            test "$(git diff --name-only --diff-filter=U)" = .github/workflows/ci.yml
+            git checkout --ours .github/workflows/ci.yml
+            git add .github/workflows/ci.yml
+          fi
+          git commit -m 'Combine pinned drafts for benchmark'
+          cd ..
+          for v in base php86 health repo; do docker build -t "qa:$v" "$v"; done
+          docker image inspect qa:base qa:php86 qa:health qa:repo --format '{{join .RepoTags ","}} {{.Id}} {{.Size}}'
+      - name: Loopback-only subscription workload with a mock panel
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          docker network create --internal qa-load
+          trap 'docker rm -f qa-app qa-panel >/dev/null 2>&1 || true; docker network rm qa-load >/dev/null 2>&1 || true' EXIT
+          docker run -d --name qa-panel --network qa-load --entrypoint sh qa:base -ec '
+            echo "{\"users\":{\"AbCdEfGhIjKlMnOp\":{\"status\":\"ACTIVE\"}}}" >/tmp/state.json
+            export MOCK_STATE=/tmp/state.json MOCK_LOG=/tmp/panel.log
+            exec php -S 0.0.0.0:3010 /var/www/html/tools/mock_panel.php
+          '
+          cat >fixture.php <<'PHP'
+          <?php
+          $_SERVER['REQUEST_URI']='/'; $_SERVER['REMOTE_ADDR']='127.0.0.1';
+          file_put_contents('/var/www/html/data/config.php', "<?php\nreturn ['installed'=>true,'db'=>['driver'=>'sqlite','path'=>__DIR__.'/submw.sqlite']];\n");
+          require '/var/www/html/lib.php';
+          $p=db(); if (!$p) exit(10);
+          foreach (install_statements() as $s) $p->exec($s);
+          foreach (install_seed_values() as $k => $v) set_setting($k,$v);
+          foreach (['sub_source'=>'panel','remnawave_url'=>'http://qa-panel:3010','remnawave_api_key'=>'synthetic','geoip_auto'=>'0'] as $k=>$v) set_setting($k,$v);
+          PHP
+          cat >load.py <<'PY'
+          import concurrent.futures, http.client, json, statistics, sys, time
+          name, addr, p, n, sec = sys.argv[1:]
+          p,n,sec = int(p),int(n),int(sec)
+          deadline = time.monotonic() + sec
+          def client(_):
+              d = []; counts = {}; total = 0
+              c = http.client.HTTPConnection(addr,p,timeout=5)
+              try:
+                  while time.monotonic() < deadline:
+                      start = time.perf_counter()
+                      status = 'error'
+                      try:
+                          c.request('GET','/AbCdEfGhIjKlMnOp',headers={'User-Agent':'ClashMeta/1.19.0 mihomo','Host':'qa.invalid'})
+                          r=c.getresponse()
+                          body=r.read()
+                          status=str(r.status) if r.status != 200 or body.startswith(b'proxies:') else 'bad-body'
+                      except (OSError,http.client.HTTPException):
+                          c.close()
+                      counts[status]=counts.get(status,0)+1
+                      total += 1
+                      if len(d)<3000: d.append((time.perf_counter()-start)*1000)
+              finally: c.close()
+              return total,counts,d
+          totals=0; counts={}; samples=[]; start=time.monotonic()
+          with concurrent.futures.ThreadPoolExecutor(max_workers=n) as pool:
+              for t,c,d in pool.map(client,range(n)):
+                  totals+=t; samples+=d
+                  for status,count in c.items(): counts[status]=counts.get(status,0)+count
+          dur=time.monotonic()-start
+          qs=statistics.quantiles(samples,n=100,method='inclusive') if len(samples)>1 else [0]*99
+          print(json.dumps(dict(variant=name, clients=n, seconds=round(dur,2), total=totals, rps=round(totals/dur,2), codes=counts, p50_ms=round(qs[49],2),p95_ms=round(qs[94],2),p99_ms=round(qs[98],2), samples=len(samples))))
+          if not counts.get('200'): sys.exit(1)
+          PY
+          for v in base php86 health repo; do
+            start=$(date +%s%N)
+            docker run -d --name qa-app --network qa-load --cpus=2 --memory=768m -e SUBMW_SCENARIO=standalone "qa:$v"
+            ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' qa-app)
+            docker exec -i --user www-data qa-app php <fixture.php
+            for i in $(seq 1 30); do
+              if curl --noproxy '*' -fsS --max-time 3 -A 'ClashMeta/1.19.0 mihomo' -H 'Host: qa.invalid' "http://$ip/AbCdEfGhIjKlMnOp" -o sample && grep -q '^proxies:' sample; then break; fi
+              sleep 1
+            done
+            grep -q '^proxies:' sample
+            echo "$v: readiness including fixture $(( ($(date +%s%N) - start) / 1000000 )) ms"
+            for n in 1 10 50 100 250 500; do
+              (sleep 3; docker stats --no-stream --format 'docker {{.CPUPerc}} {{.MemUsage}}' qa-app) &
+              sample_pid=$!
+              python3 load.py "$v" "$ip" 80 "$n" 8
+              wait "$sample_pid"
+            done
+            if [[ $v = repo ]]; then python3 load.py combined-soak "$ip" 80 10 1800; fi
+            docker rm -f qa-app
+          done
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Encrypted SQLite backup and restore, 20k to 1M
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git init -q source
+          cd source
+          git fetch --no-tags https://github.com/Leonid-Perkin/remnawave-subscription-middleware.git 79c8e7972909e9812c4ececa439c439fff12d056
+          git switch --detach FETCH_HEAD
+          git fetch --no-tags https://github.com/Mrvibecodic/remnawave-subscription-middleware.git 230b4c836f7bc9b98398ca89df893b125da5743e
+          git -c user.name=QA -c user.email=qa@invalid merge --no-edit 230b4c836f7bc9b98398ca89df893b125da5743e
+          docker build -t qa:backup .
+          docker run -d --name qa-backup --network none -e SUBMW_SCENARIO=standalone qa:backup
+          trap 'docker rm -f qa-backup >/dev/null' EXIT
+          docker exec -i --user www-data qa-backup php <<'PHP'
+          <?php
+          declare(strict_types=1);
+          $_SERVER['REQUEST_URI']='/'; $_SERVER['REMOTE_ADDR']='127.0.0.1';
+          file_put_contents('/var/www/html/data/config.php', "<?php\nreturn ['installed'=>true,'db'=>['driver'=>'sqlite','path'=>__DIR__.'/submw.sqlite']];\n");
+          require '/var/www/html/lib.php';
+          $p=db();
+          if (!$p) throw new RuntimeException('No test database');
+          foreach (install_statements() as $s) $p->exec($s);
+          foreach (install_seed_values() as $k=>$v) set_setting($k,$v);
+          backup_ensure_schema();
+          $insert=$p->prepare('INSERT INTO request_log (short_uuid,ip,user_agent) VALUES (?,?,?)');
+          $sig=static function()use($p) {
+            $ctx=hash_init('sha256');$n=0;
+            $s=$p->query('SELECT short_uuid,ip,user_agent FROM request_log ORDER BY id');
+            while(($row=$s->fetch(PDO::FETCH_NUM))!==false){hash_update($ctx,json_encode($row,JSON_THROW_ON_ERROR)."\n");$n++;}
+            return [$n,hash_final($ctx)];
+          };
+          foreach([20000,100000,1000000] as $n){
+            try {
+              $p->exec('DELETE FROM request_log');
+              $p->beginTransaction();
+              for($i=0;$i<$n;$i++) $insert->execute(['qa'.($i%50),'192.0.2.'.($i%250+1),'ua-'.$i]);
+              $p->commit();
+              $before=$sig();
+              if($before[0]!==$n) throw new RuntimeException('Bad fixture row count');
+              $t=microtime(true);
+              $err='';$name=backup_create('manual','synthetic-ci-pass',false,null,$err);
+              if($name==='') throw new RuntimeException('Create failed: '.$err);
+              $create=microtime(true)-$t;
+              if(backup_restore($name,'wrong-pass',[],null,$err)!==null || $sig()!==$before) throw new RuntimeException('Wrong password changed the fixture');
+              $p->exec('DELETE FROM request_log');
+              $t=microtime(true);
+              $r=backup_restore($name,'synthetic-ci-pass',['no_logs'=>false,'keep_login'=>true],null,$err);
+              $restore=microtime(true)-$t;
+              if(!is_array($r)||$sig()!==$before) throw new RuntimeException('Restore or hash check failed: '.$err);
+              echo json_encode(['rows'=>$n,'sha256'=>$before[1],'bytes'=>filesize(backup_dir().'/'.$name),'backup_s'=>round($create,2),'restore_s'=>round($restore,2),'wrong_password'=>'rejected'],JSON_THROW_ON_ERROR),PHP_EOL;
+            }catch(Throwable $e){fwrite(STDERR,$n.': '.$e->getMessage().PHP_EOL);$failed=true;}
+          }
+          exit(empty($failed)?0:1);
+          PHP

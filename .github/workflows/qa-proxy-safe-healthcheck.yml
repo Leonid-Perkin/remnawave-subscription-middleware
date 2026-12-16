@@ -1,0 +1,46 @@
+name: RSM proxy-safe healthcheck candidate
+on:
+  push:
+    branches: [qa/rsm-upstream-sync-20261216]
+permissions:
+  contents: read
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: cfc76aff96009739465e58b0672601bcf5c76115
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Apply the exact synchronized upstream revision
+        run: |
+          git fetch --no-tags https://github.com/Mrvibecodic/remnawave-subscription-middleware.git 230b4c836f7bc9b98398ca89df893b125da5743e
+          git -c user.name=QA -c user.email=qa@invalid merge --no-edit 230b4c836f7bc9b98398ca89df893b125da5743e
+          git merge-base --is-ancestor 230b4c836f7bc9b98398ca89df893b125da5743e HEAD
+      - name: Build candidate without cache
+        run: |
+          set -eux
+          docker build --pull --no-cache -t rsm-loopback-qa .
+          docker network create --internal rsm-loopback-net
+      - name: Default environment and ordinary HTTP proxy with no exception
+        run: |
+          set -eu
+          start_and_wait() {
+            container="$1"
+            shift
+            docker run -d --name "$container" --network rsm-loopback-net --health-interval=2s "$@" rsm-loopback-qa
+            for i in $(seq 1 50); do
+              [ "$(docker inspect -f '{{.State.Health.Status}}' "$container")" != healthy ] || break
+              sleep 1
+            done
+            docker inspect -f '{{json .State.Health}}' "$container"
+            test "$(docker inspect -f '{{.State.Health.Status}}' "$container")" = healthy
+          }
+          start_and_wait rsm-no-proxy-env
+          start_and_wait rsm-http-proxy-env -e http_proxy=http://unavailable-proxy.invalid:3128 -e no_proxy= -e NO_PROXY=
+          docker exec rsm-http-proxy-env php -r '$c=curl_init("http://127.0.0.1/_submw_health");curl_setopt_array($c,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>3]);$response=curl_exec($c);exit($response===false && curl_errno($c)===5?0:1);'
+          echo 'Normal cURL honors the configured unreachable proxy, Docker healthcheck bypasses it.'
+      - if: always()
+        run: docker rm -f rsm-no-proxy-env rsm-http-proxy-env 2>/dev/null || true

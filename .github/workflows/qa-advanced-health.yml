@@ -1,0 +1,59 @@
+name: RSM advanced health QA
+on:
+  push:
+    branches: [qa/rsm-upstream-sync-20261216]
+    paths: [.github/workflows/qa-advanced-health.yml]
+permissions:
+  contents: read
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: cfc76aff96009739465e58b0672601bcf5c76115
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Apply the exact synchronized upstream revision
+        run: |
+          git fetch --no-tags https://github.com/Mrvibecodic/remnawave-subscription-middleware.git 230b4c836f7bc9b98398ca89df893b125da5743e
+          git -c user.name=QA -c user.email=qa@invalid merge --no-edit 230b4c836f7bc9b98398ca89df893b125da5743e
+          git merge-base --is-ancestor 230b4c836f7bc9b98398ca89df893b125da5743e HEAD
+      - run: |
+          docker build --pull -t rsm-qa .
+          docker network create --internal rsm-qa-net
+      - name: PHP-FPM termination with and without restart policy
+        run: |
+          set -eux
+          wait_health() { for i in $(seq 1 50); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' "$1")" != "$2" ] || return 0
+            sleep 1
+          done; return 1; }
+          for policy in no on-failure:2; do
+            n=termination-${policy%%:*}
+            docker run -d --name "$n" --network rsm-qa-net --restart "$policy" --health-interval=2s rsm-qa
+            wait_health "$n" healthy
+            if [ "$policy" != no ]; then sleep 11; fi
+            docker exec "$n" sh -ec 'p=$(cat /usr/local/var/run/php-fpm.pid 2>/dev/null || true); if [ -z "$p" ]; then for f in /proc/[0-9]*/cmdline; do case "$(tr "\000" " " < "$f" 2>/dev/null || true)" in "php-fpm: master process "*) p=${f#/proc/}; p=${p%/cmdline}; break;; esac; done; fi; test -n "$p"; kill -TERM "$p"'
+            if [ "$policy" = no ]; then
+              test "$(timeout 30 docker wait "$n")" = 1
+            else
+              for i in $(seq 1 40); do [ "$(docker inspect -f '{{.RestartCount}}' "$n")" -lt 1 ] || break; sleep 1; done
+              test "$(docker inspect -f '{{.RestartCount}}' "$n")" = 1
+              wait_health "$n" healthy
+            fi
+            docker rm -f "$n"
+          done
+      - name: Liveness with offline MariaDB and panel addresses
+        if: always()
+        run: |
+          set -eux
+          docker run -d --name offline --network rsm-qa-net --health-interval=2s -e SUBMW_DB_HOST=db-not-running -e SUBMW_PANEL_URL=http://panel-not-running:3000 rsm-qa
+          for i in $(seq 1 35); do [ "$(docker inspect -f '{{.State.Health.Status}}' offline)" != healthy ] || break; sleep 1; done
+          test "$(docker inspect -f '{{.State.Health.Status}}' offline)" = healthy
+          docker exec offline php -r '$j=json_decode(file_get_contents("/var/www/html/data/install.json"),true); exit($j["db"]["host"]==="db-not-running" && $j["panel"]["url"]==="http://panel-not-running:3000" ? 0 : 1);'
+          echo 'Healthy while both synthetic dependency DNS records are absent; pre-install only.'
+      - name: Cleanup
+        if: always()
+        run: docker rm -f termination-no termination-on-failure offline proxied proxied-bypass fixed 2>/dev/null || true
