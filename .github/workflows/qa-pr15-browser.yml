@@ -1,0 +1,579 @@
+name: RSM real browser regression
+on:
+  push:
+    branches: [qa/rsm-pr15-post-healthcheck]
+    paths: [.github/workflows/qa-pr15-browser.yml]
+permissions:
+  contents: read
+jobs:
+  integration:
+    name: Features (${{ matrix.variant }})
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [upstream, candidate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      QA_VARIANT: ${{ matrix.variant }}
+      BASE: 54fffb7576051698a2b5eacd4e2aa192bd7ca8fe
+      HEAD_COMMIT: aad4b8e1985b6bc6f70cd3a194f54212175484e5
+    steps:
+      - name: Materialize both source candidates and build local images
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git init -q app
+          if [[ "$QA_VARIANT" == candidate ]]; then
+            git -C app fetch --no-tags https://github.com/Leonid-Perkin/remnawave-subscription-middleware.git "$HEAD_COMMIT"
+          else
+            git -C app fetch --no-tags https://github.com/Mrvibecodic/remnawave-subscription-middleware.git "$BASE"
+          fi
+          git -C app switch --detach FETCH_HEAD
+          git -C app log -6 --oneline
+          git -C app diff --check "$BASE" HEAD
+          docker build --pull -t qa:rsm app
+          docker build --pull -t qa:go app/go
+      - name: Start official Remnawave, PostgreSQL, Valkey and RSM on a private bridge
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          mkdir stage
+          cd stage
+          dbpw=$(openssl rand -hex 24)
+          hook=$(openssl rand -hex 32)
+          secret=$(openssl rand -hex 32)
+          gosecret=$(openssl rand -hex 16)
+          mkdir tls
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=qa-root -keyout tls/ca.key -out tls/ca.crt 2>/dev/null
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=panel.qa.test -keyout tls/edge.key -out tls/edge.csr 2>/dev/null
+          printf 'subjectAltName=DNS:panel.qa.test,DNS:rsm.qa.test\nextendedKeyUsage=serverAuth\n' >tls/edge.ext
+          openssl x509 -req -in tls/edge.csr -CA tls/ca.crt -CAkey tls/ca.key -CAcreateserial -days 1 -extfile tls/edge.ext -out tls/edge.crt
+          cat >panel.env <<ENV
+          APP_PORT=3000
+          METRICS_PORT=3001
+          API_INSTANCES=1
+          DATABASE_URL=postgresql://postgres:$dbpw@remnawave-db:5432/postgres
+          REDIS_SOCKET=/var/run/valkey/valkey.sock
+          APP_SECRET=$secret
+          PANEL_DOMAIN=panel.qa.test
+          FRONT_END_DOMAIN=panel.qa.test
+          SUB_PUBLIC_DOMAIN=panel.qa.test/api/sub
+          METRICS_USER=qa
+          METRICS_PASS=$secret
+          WEBHOOK_ENABLED=true
+          WEBHOOK_URL=http://wizard/webhook.php
+          WEBHOOK_SECRET_HEADER=$hook
+          IS_TELEGRAM_NOTIFICATIONS_ENABLED=false
+          BANDWIDTH_USAGE_NOTIFICATIONS_ENABLED=false
+          EXPIRATION_NOTIFICATIONS_ENABLED=false
+          NOT_CONNECTED_USERS_NOTIFICATIONS_ENABLED=false
+          ENV
+          cat > db.env <<ENV
+          POSTGRES_USER=postgres
+          POSTGRES_PASSWORD=$dbpw
+          POSTGRES_DB=postgres
+          TZ=UTC
+          ENV
+          cat > stack.yml <<'YAML'
+          services:
+            remnawave-db:
+              image: postgres:18.4
+              env_file: db.env
+              shm_size: 512mb
+              volumes: [db:/var/lib/postgresql]
+              healthcheck:
+                test: [CMD, pg_isready, "-U", postgres, "-d", postgres]
+                interval: 3s
+                retries: 20
+            valkey:
+              image: valkey/valkey:9-alpine
+              volumes: [socket:/var/run/valkey]
+              command: [valkey-server, "--save", "", "--appendonly", "no", "--unixsocket", /var/run/valkey/valkey.sock, "--unixsocketperm", "777", "--port", "0"]
+              healthcheck:
+                test: [CMD, valkey-cli, "-s", /var/run/valkey/valkey.sock, ping]
+                interval: 3s
+                retries: 20
+            panel:
+              image: remnawave/backend:3.4.11
+              env_file: panel.env
+              volumes: [socket:/var/run/valkey]
+              depends_on:
+                remnawave-db: {condition: service_healthy}
+                valkey: {condition: service_healthy}
+              healthcheck:
+                test: [CMD, curl, "-fsS", "http://127.0.0.1:3001/health"]
+                interval: 5s
+                timeout: 4s
+                start_period: 25s
+                retries: 35
+          networks:
+            default:
+              name: qa-panel-private
+              external: true
+          volumes:
+            db:
+            socket:
+          YAML
+          docker network create --internal qa-panel-private
+          docker compose -p rsm-e2e -f stack.yml up -d --wait --wait-timeout 210
+          panel_id=$(docker compose -p rsm-e2e -f stack.yml ps -q panel)
+          docker inspect -f 'Remnawave official image {{.Config.Image}}: {{.State.Health.Status}}' "$panel_id"
+          docker image inspect remnawave/backend:3.4.11 postgres:18.4 valkey/valkey:9-alpine -f '{{join .RepoTags ","}} {{join .RepoDigests ","}}'
+          docker run -d --name wizard --network qa-panel-private --health-interval=2s -e SUBMW_SCENARIO=panel -e SUBMW_PANEL_URL=https://panel.qa.test -e http_proxy=http://127.0.0.1:1 -e no_proxy=panel.qa.test,rsm.qa.test,submw-go,qa-subpage qa:rsm
+          docker cp tls/ca.crt wizard:/usr/local/share/ca-certificates/qa-root.crt
+          docker exec wizard update-ca-certificates
+          docker run -d --name submw-go --network qa-panel-private -e "SUBMW_GO_SECRET=$gosecret" qa:go
+          cat > edge.conf <<'NGINX'
+          ssl_certificate /tmp/edge.crt;
+          ssl_certificate_key /tmp/edge.key;
+          proxy_set_header Host $host;
+          proxy_set_header X-Forwarded-Host $host;
+          proxy_set_header X-Forwarded-Proto https;
+          proxy_set_header X-Forwarded-For $remote_addr;
+          server {
+              listen 443 ssl;
+              server_name panel.qa.test;
+              location / { proxy_pass http://panel:3000; }
+          }
+          server {
+              listen 443 ssl;
+              server_name rsm.qa.test;
+              location / { proxy_pass http://wizard; }
+          }
+          NGINX
+          docker run -d --name qa-edge --network qa-panel-private --network-alias rsm.qa.test --network-alias panel.qa.test -v "$PWD/edge.conf:/etc/nginx/conf.d/default.conf:ro" -v "$PWD/tls/edge.crt:/tmp/edge.crt:ro" -v "$PWD/tls/edge.key:/tmp/edge.key:ro" --entrypoint nginx qa:rsm -g 'daemon off;'
+          printf '%s\n%s\n' "$gosecret" "$hook" > wizard-secrets
+          for i in $(seq 1 50); do
+            if [[ $(docker inspect -f '{{.State.Health.Status}}' wizard) == healthy ]]; then break; fi
+            sleep 2
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' wizard)" = healthy
+          docker cp wizard-secrets wizard:/tmp/qa-secrets
+          rm -f wizard-secrets
+          echo "Isolated stack ready, RSM healthy with configured http_proxy and no loopback exclusion."
+      - name: Real panel registration, RSM HTTPS setup, synthetic subscription and Go bridge
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          docker exec -i wizard php <<'PHP'
+          <?php
+          declare(strict_types=1);
+          function need($ok,string $label): void { if (!$ok) throw new RuntimeException($label); echo "PASS: $label\n"; }
+          function handle() {
+              $c=curl_init();
+              curl_setopt_array($c,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>25,CURLOPT_COOKIEFILE=>'',CURLOPT_NOPROXY=>'*',CURLOPT_SSL_VERIFYPEER=>true,CURLOPT_SSL_VERIFYHOST=>2]);
+              return $c;
+          }
+          function req($c,string $uri,?string $payload=null,array $headers=[]): array {
+              curl_setopt_array($c,[CURLOPT_URL=>$uri,CURLOPT_HTTPHEADER=>$headers]);
+              if ($payload===null) curl_setopt($c,CURLOPT_HTTPGET,true);
+              else curl_setopt_array($c,[CURLOPT_POST=>true,CURLOPT_POSTFIELDS=>$payload]);
+              $body=curl_exec($c);
+              return [(int)curl_getinfo($c,CURLINFO_RESPONSE_CODE),(string)$body,curl_errno($c)];
+          }
+          function api($c,string $path,?array $payload=null,?string $auth=null): array {
+              $h=['Accept: application/json'];
+              if ($path==='/api/tokens') $h[]='X-Remnawave-Client-Type: browser';
+              if ($auth!==null) $h[]='Authorization: Bearer '.$auth;
+              if ($payload!==null) $h[]='Content-Type: application/json';
+              [$code,$body,$e]=req($c,'https://panel.qa.test'.$path,$payload===null?null:json_encode($payload,JSON_THROW_ON_ERROR),$h);
+              if ($code<200||$code>=300) {
+                  $o=json_decode($body,true);
+                  $m=$o['errorCode']??$o['code']??'none';
+                  throw new RuntimeException("Panel $path HTTP $code (curl $e; API code $m)");
+              }
+              $o=json_decode($body,true,512,JSON_THROW_ON_ERROR);
+              return $o['response'];
+          }
+          function state(): array {return json_decode(file_get_contents('/var/www/html/data/install.json'),true,512,JSON_THROW_ON_ERROR);}
+          $p=handle(); $c=handle();
+          $pw='Qa9'.bin2hex(random_bytes(16));
+          $qaBrowserPass=$pw;
+          $j=api($p,'/api/auth/register',['username'=>'qaadmin','password'=>$pw])['accessToken'];
+          need(is_string($j)&&$j!=='','fresh superadmin registered on real Remnawave');
+          $tok=api($p,'/api/tokens',['name'=>'isolated-rsm','expiresInDays'=>1],$j)['token'];
+          $md=api($p,'/api/system/metadata',null,$tok);
+          need(($md['version']??'')==='3.4.11','actual panel version and API token');
+          $profile=api($p,'/api/config-profiles',['name'=>'QA empty inbound','config'=>[
+              'log'=>['loglevel'=>'warning'],
+              'inbounds'=>[['tag'=>'QA-VLESS','port'=>12345,'listen'=>'127.0.0.1','protocol'=>'vless','settings'=>['clients'=>[],'decryption'=>'none']]],
+              'outbounds'=>[['protocol'=>'blackhole','tag'=>'block']],
+          ]],$tok);
+          $in=api($p,'/api/config-profiles/inbounds',null,$tok)['inbounds'];
+          $in=array_values(array_filter($in,static fn($x)=>$x['profileUuid']===$profile['uuid']&&$x['tag']==='QA-VLESS'))[0]??null;
+          need(is_array($in),'explicit synthetic VLESS inbound created');
+          $sq=api($p,'/api/internal-squads',['name'=>'QA isolated squad','inbounds'=>[$in['uuid']]],$tok);
+          api($p,'/api/hosts',['inbound'=>['configProfileUuid'=>$in['profileUuid'],'configProfileInboundUuid'=>$in['uuid']],'remark'=>'QA TEST HOST','address'=>'192.0.2.42','port'=>443],$tok);
+          $u=api($p,'/api/users',['username'=>'rsm_test_user','expireAt'=>gmdate('Y-m-d\TH:i:s\Z',time()+86400*30),'activeInternalSquads'=>[$sq['uuid']]],$tok);
+          $short=$u['shortUuid'];
+          // Remnawave can return a numeric ID instead of a UUID; RSM accepts either.
+          $qaFixtureRef=(string)($u['id']??$u['uuid']??$u['userUuid']??'');
+          need(is_string($short)&&strlen($short)>=16,'live synthetic test user created through API');
+          [$go,$hook]=file('/tmp/qa-secrets',FILE_IGNORE_NEW_LINES);
+          $key=state()['key'];
+          $admin='https://rsm.qa.test/admin/index.php';
+          [$s]=req($c,$admin.'?'.$key);
+          need($s===302,'temporary installer key accepted over trusted QA TLS');
+          [$s,$b]=req($c,$admin);
+          need($s===200&&str_contains($b,'id="inst"'),'wizard form reached');
+          foreach([
+            ['mode'=>'panel'],
+            ['url'=>'https://panel.qa.test','token'=>$tok,'tls'=>'1'],
+            ['enabled'=>'0'],
+            ['secret'=>$hook],
+          ] as $i=>$fields) {
+              [$s]=req($c,$admin,http_build_query(['act'=>'next','_g'=>$key]+$fields),['Content-Type: application/x-www-form-urlencoded']);
+              $seen=state()['step'];
+              need($s===302&&$seen===['panel','subpage','webhook','admin'][$i],"wizard transition ".($i+1)." HTTP $s step $seen");
+          }
+          [$s]=req($c,$admin,http_build_query(['act'=>'next','_g'=>$key,'admin_user'=>'rsmadmin','admin_pass'=>$pw,'admin_pass2'=>$pw]),['Content-Type: application/x-www-form-urlencoded']);
+          need($s===200&&is_file('/var/www/html/data/config.php')&&!is_file('/var/www/html/data/install.json'),'installed RSM with configuration');
+          [$s,$b]=req($c,$admin);
+          preg_match('/name="csrf" value="([a-f0-9]+)"/',$b,$m);
+          need($s===200&&isset($m[1]),'admin login form');
+          [$s]=req($c,$admin,http_build_query(['csrf'=>$m[1],'user'=>'rsmadmin','pass'=>$pw]),['Content-Type: application/x-www-form-urlencoded']);
+          need($s===302,'successful admin sign-in');
+          $_SERVER['REQUEST_URI']='/'; $_SERVER['REMOTE_ADDR']='127.0.0.1';
+          require '/var/www/html/lib.php';
+          need(setting('remnawave_url','')==='https://panel.qa.test','panel configuration persisted');
+          set_setting('geoip_auto','0');
+          set_setting('go_secret',$go);
+          $g=null;
+          for($i=0;$i<12;$i++){if(is_array($g=go_hello($err)))break;sleep(1);}
+          need(is_array($g),'authenticated PHP-Go bridge responds');
+          $apple='prizrak-box/v2.0.0 (Apple Build; Prizrak-Core v1.19.34-r3)';
+          $linux='prizrak-box/v2.0.0 (Desktop Build; Linux OS; Prizrak-Core v1.19.34-r3)';
+          $subhandle=handle();
+          foreach([$apple,$linux] as $idx=>$ua) {
+              [$s,$body,$e]=req($subhandle,'https://rsm.qa.test/'.$short,null,['User-Agent: '.$ua]);
+              $raw=base64_decode(trim($body),true);
+              need($s===200 && (str_contains($body,'192.0.2.42')||(is_string($raw)&&str_contains($raw,'192.0.2.42'))),"synthetic generated subscription reached RSM for client ".($idx+1)." (HTTP $s; curl $e)");
+          }
+          $log=$pdb=db()->prepare('SELECT user_agent FROM request_log WHERE short_uuid=?');
+          $log->execute([$short]);
+          $ua=$log->fetchAll(PDO::FETCH_COLUMN);
+          $log->closeCursor();
+          foreach([$apple=>'ios',$linux=>'linux'] as $value=>$platform) {
+              need(in_array($value,$ua,true),"real request logged for $platform");
+              $app=reqlog_client($value);
+              need($app['key']==='prizrak-box'&&$app['ver']==='2.0.0'&&$app['os']===($platform==='linux'?'desktop':$platform),"one Prizrak-Box group, correct version/platform for $platform");
+          }
+          $eventUser=api($p,'/api/users',['username'=>'rsm_event_user','expireAt'=>gmdate('Y-m-d\TH:i:s\Z',time()+86400*30),'activeInternalSquads'=>[$sq['uuid']]],$tok);
+          $wh=db()->prepare("SELECT COUNT(*) FROM webhook_log WHERE short_uuid=? AND event='user.created'");
+          $seen=false;
+          for($i=0;$i<36;$i++){
+              $wh->execute([$eventUser['shortUuid']]);
+              $qaWebhookCount=(int)$wh->fetchColumn();
+              $wh->closeCursor();
+              if($qaWebhookCount>0){$seen=true;break;}
+              sleep(1);
+          }
+          need($seen,'real panel user.created webhook signed and recorded by RSM');
+          file_put_contents('/tmp/qa-subpage.env',"REMNAWAVE_PANEL_URL=https://panel.qa.test\nREMNAWAVE_API_TOKEN=$tok\nNODE_EXTRA_CA_CERTS=/tmp/qa-ca.crt\nAPP_PORT=3010\n",LOCK_EX);
+          chmod('/tmp/qa-subpage.env',0600);
+          file_put_contents('/tmp/qa-short-id',$short,LOCK_EX);
+          // Enable only the local test widget; no external integrations are used.
+          need(set_setting('chat_embed_enabled','1') && set_setting('chat_embed_sites','https://rsm.qa.test')
+              && set_setting('chat_embed_autoopen','0') && set_setting('chat_widget_preset','1'),'local chat widget fixture enabled');
+          file_put_contents('/tmp/qa-browser-fixture.json',json_encode(['password'=>$qaBrowserPass,'short'=>$short],JSON_THROW_ON_ERROR),LOCK_EX);
+          chmod('/tmp/qa-browser-fixture.json',0600);
+          unlink('/tmp/qa-secrets');
+
+          // Use the same authenticated HTTPS session as a normal browser; never log bodies or tokens.
+          $checks = $fail = 0;
+          $check = static function(bool $ok, string $label) use (&$checks, &$fail): void {
+              $checks++;
+              if (!$ok) $fail++;
+              echo ($ok ? 'REGRESSION PASS: ' : 'REGRESSION FAIL: '), $label, PHP_EOL;
+          };
+          $views = [
+              'users','users&view=map','users&view=apps','branding','connection','webhooks','subst','panel_rules',
+              'hwid','overrides','hostov','squad_configs','wg_pool','addsub','pagekeys','clod','app','geoip','reports',
+              'reqlog','reqlog&view=clients','reqlog&view=junk','whlog','whlog_other','fwdlog','grace_users',
+              'migrate','backup','sysinfo','update','chat',
+          ];
+          $routeFailures=[];
+          $csrf='';
+          foreach ($views as $view) {
+              [$sc,$html,$ce] = req($c,$admin.'?tab='.$view);
+              $ok=$sc===200 && stripos($html,'</html>')!==false
+                  && str_contains($html,'class="rw-main"')
+                  && !preg_match('~(?:Fatal error|Uncaught (?:Error|Exception)|Parse error):~i',$html);
+              $check($ok, "SSR admin $view HTTP $sc curl $ce");
+              if (!$ok) $routeFailures[]=$view;
+              if ($csrf==='' && preg_match('~[?&](?:amp;)?csrf=([a-f0-9]{32})~',$html,$out)) $csrf=$out[1];
+          }
+          $check($csrf!=='','authenticated session has a form token');
+          $postAdmin = static fn(string $action, array $fields) => req($c,$admin.'?ajax='.$action,http_build_query(['csrf'=>$csrf]+$fields),['Content-Type: application/x-www-form-urlencoded']);
+          foreach (['reqlog'=>'kpi','chat_sessions'=>'sessions','rep_unseen'=>'n','panelmeta'=>'meta'] as $action=>$field) {
+              [$sc,$body]=req($c,$admin.'?ajax='.$action);
+              $obj=json_decode($body,true);
+              $check($sc===200 && ($obj['ok']??false)===true && array_key_exists($field,$obj), 'admin JSON '.strtok($action,'&')." HTTP $sc");
+          }
+          if ($qaFixtureRef==='') {
+              $qaUser=api($p,'/api/users/by-short-uuid/'.rawurlencode($short),null,$tok);
+              $qaFixtureRef=(string)($qaUser['id']??$qaUser['uuid']??$qaUser['userUuid']??'');
+          }
+          [$sc,$body]=req($c,$admin.'?ajax=hwids&uuid='.rawurlencode($qaFixtureRef));
+          $obj=json_decode($body,true);
+          $check($qaFixtureRef!=='' && $sc===200 && ($obj['ok']??false)===true && is_array($obj['devices']??null), "admin JSON hwids HTTP $sc");
+          [$sc,$body]=$postAdmin('go_check',['auto'=>'1']);
+          $obj=json_decode($body,true);
+          $check($sc===200 && ($obj['alive']??false)===true, "authenticated Go status HTTP $sc");
+          [$sc,$body]=$postAdmin('docs_note',['st'=>'ok']);
+          // Check HTTP writes from a new, read-only perspective, outside earlier SQLite cursors and app caches.
+          $qaRead = static function(string $sql, array $params) {
+              $pdo = new PDO('sqlite:'.default_db_path());
+              $pdo->exec('PRAGMA query_only=ON');
+              $st = $pdo->prepare($sql);
+              $st->execute($params);
+              $value = $st->fetchColumn();
+              $st->closeCursor();
+              return $value;
+          };
+          $qaPref = $qaRead('SELECT v FROM settings WHERE k=?',['docs_note']);
+          $qaPostOk = (json_decode($body,true)['ok']??false)===true;
+          $check($sc===200 && $qaPostOk && $qaPref==='ok', "admin preference persists HTTP $sc write ".(int)$qaPostOk." read ".(int)($qaPref==='ok'));
+          $target='https://rsm.qa.test/qa-synthetic-secondary';
+          [$sc,$body]=$postAdmin('addsub_map_set',['short_uuid'=>$short,'url'=>$target,'note'=>'regression only']);
+          $qaMap = $qaRead('SELECT add_url FROM addsub_map WHERE main_short=?',[$short]);
+          $qaPostOk = (json_decode($body,true)['ok']??false)===true;
+          $check($sc===200 && $qaPostOk && $qaMap===$target,"additional subscription mapping saves HTTP $sc write ".(int)$qaPostOk." read ".(int)($qaMap===$target));
+          [$sc,$body]=$postAdmin('addsub_map_del',['short_uuid'=>$short]);
+          $qaMap = $qaRead('SELECT add_url FROM addsub_map WHERE main_short=?',[$short]);
+          $qaPostOk = (json_decode($body,true)['ok']??false)===true;
+          $check($sc===200 && $qaPostOk && $qaMap===false,"additional subscription mapping removes HTTP $sc write ".(int)$qaPostOk." read ".(int)($qaMap===false));
+          [$sc,$body]=req($c,$admin.'?tab=whlog&wh_csv=1&wh_mask=1');
+          $check($sc===200 && str_contains($body,'event;short_uuid;username') && str_contains($body,'user.created')
+              && !str_contains($body,'rsm_event_user') && !str_contains($body,$eventUser['shortUuid']),"masked webhook CSV contains event and hides identifiers HTTP $sc");
+          [$sc]=req($c,$admin.'?logout=1&csrf='.$csrf);
+          [$sc2,$body]=req($c,$admin);
+          $check($sc===302 && $sc2===200 && str_contains($body,'Админка · вход'),"logout returns to sign-in HTTP $sc/$sc2");
+          echo "FEATURE-REGRESSION: total=$checks failed=$fail\n";
+          if ($fail!==0) throw new RuntimeException('Feature assertions failed; see labels above.');
+          PHP
+      - name: Real optional subscription page through RSM
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          docker cp wizard:/tmp/qa-subpage.env stage/subpage.env
+          docker run -d --name qa-subpage --network qa-panel-private --env-file stage/subpage.env -v "$PWD/stage/tls/ca.crt:/tmp/qa-ca.crt:ro" remnawave/subscription-page:latest
+          rm stage/subpage.env
+          docker image inspect remnawave/subscription-page:latest -f '{{join .RepoDigests ","}}'
+          docker exec -i wizard php <<'PHP'
+          <?php
+          $_SERVER['REQUEST_URI']='/'; $_SERVER['REMOTE_ADDR']='127.0.0.1';
+          require '/var/www/html/lib.php';
+          require_once '/var/www/html/lib/install_probe.php';
+          $short=trim(file_get_contents('/tmp/qa-short-id'));
+          for($i=0;$i<20;$i++) {
+              $probe=inst_subpage_probe('http://qa-subpage:3010',$short);
+              if($probe['ok']) break;
+              sleep(2);
+          }
+          if(empty($probe['ok'])) throw new RuntimeException('Official subpage probe '.$probe['st']);
+          set_setting('subpage_external_url','http://qa-subpage:3010');
+          $c=curl_init('https://rsm.qa.test/'.$short);
+          curl_setopt_array($c,[CURLOPT_NOPROXY=>'*',CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>15,CURLOPT_USERAGENT=>'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36',CURLOPT_HTTPHEADER=>['Accept: text/html']]);
+          $body=curl_exec($c);
+          $status=curl_getinfo($c,CURLINFO_RESPONSE_CODE);
+          $ct=(string)curl_getinfo($c,CURLINFO_CONTENT_TYPE);
+          if($status!==200||!str_starts_with($ct,'text/html')||!is_string($body)||strlen($body)<100) throw new RuntimeException("External subscription page through RSM HTTP $status");
+          echo "PASS: actual subscription-page produced HTML through RSM for live-panel synthetic account",PHP_EOL;
+          unlink('/tmp/qa-subpage.env');
+          unlink('/tmp/qa-short-id');
+          PHP
+      - name: Playwright drives real Chromium against private RSM
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          testdir="$RUNNER_TEMP/rsm-ui"
+          mkdir -p "$testdir"
+          npm install --prefix "$testdir" --no-audit --no-fund --ignore-scripts playwright@1.56.1
+          docker pull mcr.microsoft.com/playwright:v1.56.1-noble
+          docker cp wizard:/tmp/qa-browser-fixture.json "$testdir/fixture.json"
+          docker exec wizard rm -f /tmp/qa-browser-fixture.json
+          spki=$(openssl x509 -in stage/tls/edge.crt -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A)
+          trap 'rm -f "$testdir/fixture.json"' EXIT
+          cat >"$testdir/qa.cjs" <<'JS'
+          const { chromium, devices } = require('playwright');
+          const fs = require('node:fs');
+          const { password, short } = JSON.parse(fs.readFileSync('/tmp/rsm-ui-fixture.json','utf8'));
+          const base='https://rsm.qa.test';
+          let passed=0, failed=0, pageErrors=0;
+          function need(ok,phase){ if(!ok){const e=new Error();e.phase=phase;throw e;} }
+          async function check(label, run){
+            try {await run(); passed++; console.log('BROWSER PASS: '+label);}
+            catch(e){failed++; console.log('BROWSER FAIL: '+label+' ['+(e.phase||e.name||'exception')+']');}
+          }
+          function listen(page){page.on('pageerror',()=>pageErrors++); page.setDefaultTimeout(9000);}
+          async function login(page){
+            const res=await page.goto(base+'/admin/index.php',{waitUntil:'domcontentloaded'});
+            need(res?.ok(),'login-page');
+            await page.locator('#username').fill('rsmadmin');
+            await page.locator('#password').fill(password);
+            await page.locator('button.lg-go').click();
+            await page.locator('main.rw-main').waitFor();
+          }
+          async function tab(page,key){
+            const btn=page.locator('.rw-nav [data-nk="'+key+'"]');
+            const collapsed=page.locator('.navacc.closed').filter({has:page.locator('[data-nk="'+key+'"]')});
+            if(await collapsed.count()) await collapsed.locator('.navacc-h').click();
+            try{
+              await btn.click();
+              await page.waitForURL(u=>u.searchParams.get('tab')===key);
+            }catch(e){if(e.name==='TimeoutError')e.phase='nav-'+key;throw e;}
+          }
+          function getResp(page,ajax,method='GET'){
+            return page.waitForResponse(r=>{
+              const u=new URL(r.url());
+              return u.origin===base&&u.searchParams.get('ajax')===ajax&&r.request().method()===method
+                &&(ajax!=='reqlog'||u.searchParams.get('fresh')==='1');
+            },{timeout:15000});
+          }
+          (async()=>{
+            const browser=await chromium.launch({args:['--ignore-certificate-errors-spki-list='+process.env.QA_CERT_SPKI,'--no-proxy-server']});
+            try {
+              console.log('BROWSER ENGINE: Chromium '+browser.version());
+              const ctx=await browser.newContext({viewport:{width:1440,height:960}});
+              const page=await ctx.newPage(); listen(page);
+              let logged=false;
+              await check('desktop session signs in through the form',async()=>{await login(page);logged=true;});
+              if(logged){
+                await check('theme buttons update DOM and survive reload',async()=>{
+                  await page.locator('button[data-theme-set="light"]').click();
+                  await page.waitForFunction(()=>document.documentElement.dataset.theme==='light');
+                  await page.locator('button[data-theme-set="dark"]').click();
+                  await page.reload({waitUntil:'domcontentloaded'});
+                  await page.waitForFunction(()=>document.documentElement.dataset.theme==='dark'&&localStorage.getItem('submw_theme')==='dark');
+                });
+                await check('user search filters real Remnawave rows in JavaScript',async()=>{
+                  await tab(page,'users');
+                  const q=page.locator('#uxQ'), body=page.locator('#uxBody');
+                  await body.getByText('rsm_test_user',{exact:true}).waitFor();
+                  await q.fill('no-such-qa-user');
+                  await body.getByText('rsm_test_user',{exact:true}).waitFor({state:'hidden'});
+                  await q.fill('rsm_test_user');
+                  await body.getByText('rsm_test_user',{exact:true}).waitFor();
+                  need(await body.locator('tr[data-su]').count()===1,'search-row-count');
+                });
+                await check('user drawer writes and removes synthetic subscription through UI',async()=>{
+                  await tab(page,'users');
+                  await page.locator('#uxQ').fill('rsm_test_user');
+                  await page.locator('#uxBody').getByText('rsm_test_user',{exact:true}).click();
+                  await page.locator('#uxOv.open').waitFor();
+                  await page.locator('#uxDr button[data-a="addsub"]').click();
+                  await page.locator('#uxPkU').fill(base+'/qa-ui-secondary-fixture');
+                  let [data]=await Promise.all([getResp(page,'addsub_map_set','POST'),page.locator('#uxPkGo').click()]);
+                  need(data.ok()&&(await data.json()).ok===true,'mapping-save-response');
+                  await page.locator('#uxPickOv.open').waitFor({state:'hidden'});
+                  await page.locator('#uxDr button[data-a="addsub"]').click();
+                  need((await page.locator('#uxPkU').inputValue())===base+'/qa-ui-secondary-fixture','mapping-reopened');
+                  [data]=await Promise.all([getResp(page,'addsub_map_del','POST'),page.locator('#uxPkDel').click()]);
+                  need(data.ok()&&(await data.json()).ok===true,'mapping-delete-response');
+                  await page.locator('#uxPickOv.open').waitFor({state:'hidden'});
+                  await page.locator('#uxDr button[data-a="addsub"]').click();
+                  need((await page.locator('#uxPkU').inputValue())==='','mapping-removed');
+                  await page.goto(base+'/admin/index.php',{waitUntil:'domcontentloaded'});
+                });
+                await check('request log refresh fetches data and updates the DOM',async()=>{
+                  await page.goto(base+'/admin/index.php',{waitUntil:'domcontentloaded'});
+                  await tab(page,'reqlog');
+                  // The click must refresh the DOM even if the request count is unchanged.
+                  await page.locator('#rlCount').evaluate(node=>{node.textContent='pending';});
+                  const [response]=await Promise.all([getResp(page,'reqlog'),page.locator('button[onclick="rlRefresh(true)"]').click()]);
+                  const d=await response.json();
+                  need(response.ok()&&d.ok===true&&Number.isInteger(d.count)&&d.count>=0&&typeof d.html==='string','log-payload');
+                  await page.waitForFunction(n=>document.getElementById('rlCount')?.textContent===String(n),d.count);
+                });
+                await check('connection help opens and Escape dismisses it',async()=>{
+                  await tab(page,'connection');
+                  await page.locator('button[onclick="help(\'origin\')"]').click();
+                  await page.locator('#helpOv.open').waitFor();
+                  need((await page.locator('#helpBody').innerText()).trim().length>0,'help-body');
+                  await page.keyboard.press('Escape');
+                  await page.locator('#helpOv.open').waitFor({state:'hidden'});
+                });
+                await check('webhook form adds, serializes and removes a row',async()=>{
+                  await tab(page,'webhooks');
+                  const rows=page.locator('#fwdRows .fwd-row');
+                  const before=await rows.count();
+                  await page.locator('button[onclick="fwdAdd()"]').click();
+                  const newRow=rows.last();
+                  await newRow.locator('.f-name').fill('QA browser fixture');
+                  await newRow.locator('.f-url').fill('http://wizard/qa-no-send');
+                  const serialized=JSON.parse(await page.locator('#fwd_json').inputValue());
+                  need(serialized.some(x=>x.name==='QA browser fixture'&&x.url==='http://wizard/qa-no-send'),'webhook-dom-sync');
+                  await newRow.locator('.fwd-del').click();
+                  need((await rows.count())===before,'webhook-row-remove');
+                });
+                await check('public subscription page loads in Chromium',async()=>{
+                  const sub=await ctx.newPage();listen(sub);
+                  const res=await sub.goto(base+'/'+encodeURIComponent(short),{waitUntil:'domcontentloaded'});
+                  need(res?.ok()&&/text\/html/i.test(res.headers()['content-type']||''),'subscription-http');
+                  await sub.locator('body').waitFor();
+                  need((await sub.content()).length>100,'subscription-html');
+                  await sub.close();
+                });
+                await check('logout click returns to the real sign-in screen',async()=>{
+                  await page.goto(base+'/admin/index.php',{waitUntil:'domcontentloaded'});
+                  await page.locator('a.hbtn-out').click();
+                  await page.locator('#username').waitFor();
+                });
+              }
+              await ctx.close();
+              await check('mobile touch opens menu and navigates to request log',async()=>{
+                const phone=await browser.newContext(devices['iPhone 13']);
+                try{
+                  const mobile=await phone.newPage();listen(mobile);
+                  await login(mobile);
+                  await mobile.locator('.navtoggle').tap();
+                  await mobile.locator('.rw-app.nav-open').waitFor();
+                  let link=mobile.locator('.rw-nav [data-nk="reqlog"]');
+                  if(!(await link.isVisible())) await mobile.locator('.navacc').filter({has:mobile.locator('[data-nk="reqlog"]')}).locator('.navacc-h').tap();
+                  await link.tap();
+                  await mobile.waitForURL(u=>u.searchParams.get('tab')==='reqlog');
+                  await mobile.locator('#rlBody').waitFor();
+                }finally{await phone.close();}
+              });
+              await check('upstream mobile chat button measures 48px and opens on tap',async()=>{
+                const url=base+'/chat.php?embed=1&site='+encodeURIComponent(base);
+                const wide=await browser.newContext({viewport:{width:1440,height:960}});
+                const phone=await browser.newContext(devices['iPhone 13']);
+                try{
+                  const desk=await wide.newPage(), mobile=await phone.newPage();
+                  listen(desk);listen(mobile);
+                  need((await desk.goto(url,{waitUntil:'domcontentloaded'}))?.ok(),'chat-desktop-http');
+                  need((await mobile.goto(url,{waitUntil:'domcontentloaded'}))?.ok(),'chat-mobile-http');
+                  const button=mobile.locator('#lnch');
+                  const dw=(await desk.locator('#lnch').boundingBox())?.width;
+                  const mw=(await button.boundingBox())?.width;
+                  need(dw===60&&mw===48,'chat-button-dimensions');
+                  await button.tap();
+                  await mobile.locator('#w.open').waitFor();
+                  await mobile.locator('#x').tap();
+                  await mobile.locator('#w.open').waitFor({state:'hidden'});
+                }finally{await phone.close();await wide.close();}
+              });
+              await check('no uncaught page JavaScript errors',async()=>need(pageErrors===0,'page-errors-'+pageErrors));
+            } finally {await browser.close();}
+            console.log('BROWSER-REGRESSION: total='+(passed+failed)+' passed='+passed+' failed='+failed+' pageErrors='+pageErrors);
+            if(failed||passed!==12) process.exitCode=1;
+          })().catch(e=>{console.log('BROWSER HARNESS FAIL: '+(e.phase||e.name||'exception'));process.exitCode=1;});
+          JS
+          docker run --rm --name rsm-qa-browser --shm-size=1g --network qa-panel-private \
+            -e "QA_CERT_SPKI=$spki" -v "$testdir:/pw:ro" -v "$testdir/fixture.json:/tmp/rsm-ui-fixture.json:ro" \
+            mcr.microsoft.com/playwright:v1.56.1-noble node /pw/qa.cjs
+      - name: Clean up all isolated containers and database storage
+        if: always()
+        shell: bash
+        run: |
+          docker rm -f rsm-qa-browser qa-edge wizard submw-go qa-subpage >/dev/null 2>&1 || true
+          if test -f stage/stack.yml; then (cd stage; docker compose -p rsm-e2e -f stack.yml down -v --remove-orphans); fi
+          docker network rm qa-panel-private >/dev/null 2>&1 || true
+          rm -rf stage "$RUNNER_TEMP/rsm-ui"
+

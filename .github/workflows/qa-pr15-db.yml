@@ -1,0 +1,76 @@
+name: RSM pinned PHP and database matrix
+on:
+  push:
+    branches: [qa/rsm-pr15-post-healthcheck]
+    paths: [.github/workflows/qa-pr15-db.yml]
+permissions:
+  contents: read
+jobs:
+  matrix:
+    name: PHP ${{ matrix.php }} / ${{ matrix.db }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        php: ['8.3','8.4','8.5','8.6']
+        db: [sqlite, mariadb-10.11, mariadb-11.8, mysql-8.4]
+    services:
+      db:
+        image: ${{ matrix.db == 'mariadb-10.11' && 'mariadb:10.11' || matrix.db == 'mariadb-11.8' && 'mariadb:11.8' || matrix.db == 'mysql-8.4' && 'mysql:8.4' || '' }}
+        env:
+          MYSQL_ROOT_PASSWORD: disposable-matrix-root
+          MYSQL_DATABASE: submw_test
+          MYSQL_USER: submw_test
+          MYSQL_PASSWORD: ci-test-only
+        ports:
+          - 3306/tcp
+    steps:
+      - name: Check out the updated PHP 8.6 commit
+        uses: actions/checkout@v7
+        with:
+          ref: aad4b8e1985b6bc6f70cd3a194f54212175484e5
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - name: Go checks and live test binary
+        working-directory: go
+        shell: bash
+        run: |
+          go version
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race -count=1 ./...
+          go build -o "$RUNNER_TEMP/submw-go" .
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: pdo_sqlite, pdo_mysql, curl, mbstring, dom, sodium
+          coverage: none
+      - name: Check database connection and run the real PHP suite
+        env:
+          SUBMW_TEST_GO_BIN: ${{ runner.temp }}/submw-go
+          DB_KIND: ${{ matrix.db }}
+          DB_PORT: ${{ job.services.db.ports[3306] }}
+        shell: bash
+        run: |
+          php -v
+          if [[ $DB_KIND != sqlite ]]; then
+            export SUBMW_TEST_MYSQL="host=127.0.0.1;port=$DB_PORT;name=submw_test;user=submw_test;pass=ci-test-only"
+            ready=false
+            for i in $(seq 1 60); do
+              if php -r 'try { $p=new PDO("mysql:host=127.0.0.1;port=".getenv("DB_PORT").";dbname=submw_test","submw_test","ci-test-only",[PDO::ATTR_TIMEOUT=>2]); echo $p->query("SELECT VERSION()")->fetchColumn(),PHP_EOL; } catch (Throwable $e) { exit(1); }'; then
+                ready=true
+                break
+              fi
+              sleep 2
+            done
+            test "$ready" = true
+          else
+            php -r 'echo (new PDO("sqlite::memory:"))->query("SELECT sqlite_version()")->fetchColumn(), PHP_EOL;'
+          fi
+          time php tools/test.php
+
